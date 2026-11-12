@@ -1370,7 +1370,7 @@ func routeCallback(_ proxy: CGEventTapProxy, _ type: CGEventType, _ event: CGEve
     let code = Int(event.getIntegerValueField(.keyboardEventKeycode))
     switch type {
     case .keyDown, .keyUp:
-        if type == .keyDown, code == 24, event.flags.contains(.maskControl) { routeStopped = true; break } // Control+= finishes
+        if code == 24 { if type == .keyDown { routeStopped = true }; break } // = finishes (and isn't part of the route)
         if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 { routeEvents.append(RouteEvent(t: t, k: "key", c: code, d: type == .keyDown)) }
     case .flagsChanged:
         if let mask = modifierMasks[code] { routeEvents.append(RouteEvent(t: t, k: "mod", c: code, d: event.flags.contains(mask))) }
@@ -1432,8 +1432,8 @@ func recordRoute(name: String = "route") async {
     routeEvents = []
     routeStopped = false
     routeStart = CACurrentMediaTime()
-    print(name == "rejoin" ? "Recording: click through the prompt to get back into the game (Reconnect, or the Servers tab and a server), then press Control+= to finish."
-                           : "Recording: walk to your fishing spot, stand still for a second, then press Control+= to finish.")
+    print(name == "rejoin" ? "Recording: click through the prompt to get back into the game (Reconnect, or the Servers tab and a server), then press = to finish."
+                           : "Recording: walk to your fishing spot, stand still for a second, then press = to finish.")
     while !routeStopped { try? await Task.sleep(for: .milliseconds(50)) }
     let end = CACurrentMediaTime() - routeStart
     // Drop the moment of reaching for the finish chord, then make sure every key and button that was pressed gets released.
