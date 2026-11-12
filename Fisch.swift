@@ -311,7 +311,7 @@ enum ReelObservation {
 }
 
 func observeReel(_ image: CGImage, expectedBar: Double? = nil, expectedWidth: Double? = nil,
-                 expectedFish: Double? = nil, fishAge: Double = 0, motionTolerance: Double = 0.07) -> ReelObservation {
+                 expectedFish: Double? = nil, fishAge: Double = 0, minBarWidth: Double = 0, motionTolerance: Double = 0.07) -> ReelObservation {
     let region = reelRegion(image.width, image.height)
     guard let crop = image.cropping(to: region) else { return .uncertain }
     let (w, h) = (crop.width, crop.height)
@@ -435,7 +435,7 @@ func observeReel(_ image: CGImage, expectedBar: Double? = nil, expectedWidth: Do
     }
     var bars: [(bar: Double, width: Double, score: Double)] = []
     for start in starts {
-        for end in ends where end - start >= dy(15) && Double(end - start) <= width * 0.94 {
+        for end in ends where end - start >= max(dy(15), Int(width * minBarWidth)) && Double(end - start) <= width * 0.94 {
             func isBar(_ x: Int) -> Bool {
                 // Arrows cut through the middle rows, while the bar reaches the outer rows.
                 let inside = rows.map { brightness(x, $0) }.sorted()[3]
@@ -453,8 +453,16 @@ func observeReel(_ image: CGImage, expectedBar: Double? = nil, expectedWidth: Do
                     return Int(pixels[i + 1]) - Int(pixels[i + 2])
                 }
                 let outsideGreen = max(0, greenness(y - margin), greenness(y + margin))
+                // Over bright red scenery the rows above and below are warmer than the bar, but the bar still keeps its
+                // brown (green channel ~40) where the rail over the same scenery goes to near-black red (green ~10).
+                func brownOverGlow(_ x: Int, _ row: Int) -> Bool {
+                    let i = row * bytesPerRow + x * 4
+                    let (r, g, b) = (Int(pixels[i]), Int(pixels[i + 1]), Int(pixels[i + 2]))
+                    return g >= 30 && r - b >= 25 && r > g + 15 && max(outsideWarmth, 0) >= 100
+                }
                 return rows.filter { row in
-                    (54...145).contains(brightness(x, row)) && (warmth(row) >= outsideWarmth + 14 || greenness(row) >= outsideGreen + 14)
+                    (54...145).contains(brightness(x, row)) && (warmth(row) >= outsideWarmth + 14 || greenness(row) >= outsideGreen + 14
+                        || brownOverGlow(x, row))
                 }.count >= 3
             }
             let inset = min(probe * 2, (end - start) / 4)
@@ -2794,7 +2802,8 @@ func run() async {
                         }
                         let observation = observeReel(frame.image,
                                                       expectedBar: age < 0.18 ? expectedBar : nil,
-                                                      expectedWidth: age < 0.35 ? reelWidth : nil, expectedFish: age < 0.5 ? last?.fish : nil, fishAge: age,
+                                                      expectedWidth: age < 0.35 ? reelWidth : nil, expectedFish: age < 0.5 ? last?.fish : nil, fishAge: age, minBarWidth: 0.1, // no rod's bar is under ~0.28 of the track; thin scenery edges aren't bars
+                                                     
                                                       motionTolerance: 0.04 + min(age, 0.18) * 1.8)
                         seen = observation.reading
                         if let reading = seen, let last, age >= 0.18,
