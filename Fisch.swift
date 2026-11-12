@@ -363,9 +363,24 @@ func observeReel(_ image: CGImage, expectedBar: Double? = nil, expectedWidth: Do
         let runs = zip(supported, supported.dropFirst()).filter { !$0 && $1 }.count
         // A solid bar block standing out from the scene is itself proof of the track, even when the rail and its end caps
         // vanish into pitch-black scenery (the bar turns dim olive and the rail is black on black there).
+        // Only one solid block counts: scattered bright text or glow (the catch popup) is not a bar. The block's
+        // ends must be sharp edges, and everything between them (bar arrows aside) must be bar.
         var (run, longest) = (0, 0)
         for on in barColumns { run = on ? run + 1 : 0; longest = max(longest, run) }
-        let blockOnly = longest >= max(6, columns.count / 14)
+        var blockOnly = false
+        if longest >= max(6, columns.count / 14), let first = barColumns.firstIndex(of: true), let last = barColumns.lastIndex(of: true) {
+            let solid = barColumns[first...last].filter { $0 }.count
+            func sharp(_ inner: Int, _ outer: Int) -> Bool {
+                guard outer > 0, outer < columns.count - 1 else { return true } // against the end of the track
+                // The edge can fall between two sampled columns: either of the next two being dark is enough.
+                let farther = outer + (outer - inner)
+                let reference = brightness(columns[inner], y)
+                return brightness(columns[outer], y) + 40 < reference
+                    || (columns.indices.contains(farther) && brightness(columns[farther], y) + 40 < reference)
+            }
+            blockOnly = solid * 10 >= (last - first + 1) * 7 && (last - first + 1) <= Int(Double(columns.count) * 0.94)
+                && sharp(first, first - 1) && sharp(last, last + 1)
+        }
         let score = votes - runs * 2 + (caps ? columns.count / 2 : 0) + (blockOnly ? columns.count / 3 : 0)
         if score > (best?.score ?? 0) { best = (y, votes, score, caps || blockOnly) }
     }
@@ -418,8 +433,14 @@ func observeReel(_ image: CGImage, expectedBar: Double? = nil, expectedWidth: Do
                     return Int(pixels[i]) - Int(pixels[i + 2])
                 }
                 let outsideWarmth = max(0, warmth(y - margin), warmth(y + margin))
+                // ...and olive-green when the fish is far outside it (over bright, bluish scenery it is darker than the sky).
+                func greenness(_ row: Int) -> Int {
+                    let i = row * bytesPerRow + x * 4
+                    return Int(pixels[i + 1]) - Int(pixels[i + 2])
+                }
+                let outsideGreen = max(0, greenness(y - margin), greenness(y + margin))
                 return rows.filter { row in
-                    (54...145).contains(brightness(x, row)) && warmth(row) >= outsideWarmth + 14
+                    (54...145).contains(brightness(x, row)) && (warmth(row) >= outsideWarmth + 14 || greenness(row) >= outsideGreen + 14)
                 }.count >= 3
             }
             let inset = min(probe * 2, (end - start) / 4)
