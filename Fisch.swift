@@ -1448,6 +1448,15 @@ func playRoute(_ name: String = "route", frame: CGRect) async -> Bool {
     return true
 }
 
+// True when the internet answers; rejoining while the Wi-Fi is down would only use up the reconnect attempts.
+func internetReachable() async -> Bool {
+    var request = URLRequest(url: URL(string: "https://www.roblox.com")!)
+    request.httpMethod = "HEAD"
+    request.timeoutInterval = 5
+    guard let (_, response) = try? await URLSession.shared.data(for: request) else { return false }
+    return (response as? HTTPURLResponse) != nil
+}
+
 // Joins Fisch through Roblox's deep link, waits for the game to load, walks the recorded route and equips the rod.
 func rejoinFisch(viaPrompt: Bool = false) async -> Bool {
     if viaPrompt, hasRoute("rejoin") {
@@ -1998,6 +2007,16 @@ func run() async {
 
     // Used where fishing would otherwise give up: a dropped connection looks exactly like "nothing works".
     func giveUpOrReconnect(_ reason: String, promptPossible: Bool = true) async {
+        if !(await internetReachable()) {
+            print("No internet; waiting for it to come back before rejoining (up to 30 minutes).")
+            var back = false
+            for _ in 0..<360 {
+                try? await Task.sleep(for: .seconds(5))
+                if await internetReachable() { back = true; break }
+            }
+            guard back else { halt("the internet did not come back within 30 minutes"); return }
+            print("Internet is back.")
+        }
         recentReconnects.removeAll { wallNow().timeIntervalSince($0) > 7200 }
         if recentReconnects.count >= 3 {
             halt("\(reason), and it already reconnected 3 times in 2 hours", saveScreen: true)
