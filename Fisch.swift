@@ -2651,6 +2651,11 @@ func run() async {
                     let smooth = recent.count == 4 && zip(recent, recent.dropFirst()).allSatisfy { $0 < $1 }
                     let rate = smooth ? slope(fills.suffix(4).map { ($0.time, $0.value) }) : 0
                     ready = fill + rate * releaseLag >= castTarget + 0.015 || (!smooth && fill >= castTarget) || falling
+                } else if sawCastMeter, fills.count >= 4, let last = fills.last, hostTime() - last.time > 0.1, hostTime() - last.time < 0.9,
+                          case let recent = Array(fills.suffix(4)), zip(recent, recent.dropFirst()).allSatisfy({ $0.value < $1.value }),
+                          case let rate = slope(recent.map { ($0.time, $0.value) }), rate > 0.3, last.value > 0.4 {
+                    // Something covers the meter mid-climb (the bar vanishes): carry on at the speed it was rising.
+                    ready = last.value + rate * (hostTime() - last.time + releaseLag) >= castTarget + 0.015
                 }
                 let waited = wallNow().timeIntervalSince(since)
                 // The meter fills in about the same time every cast with a given rod, so once a few visible casts
