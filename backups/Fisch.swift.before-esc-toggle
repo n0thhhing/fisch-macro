@@ -1,0 +1,1331 @@
+import AppKit
+import CoreGraphics
+import ImageIO
+import ScreenCaptureKit
+import VideoToolbox
+
+// MARK: - Window capture
+
+// Continuous window capture; the loop reads the newest frame instead of requesting a screenshot each pass.
+final class FrameStream: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var frame: (image: CGImage, time: Double)?
+    private var failure: Error?
+    private var stream: SCStream!
+
+    init(filter: SCContentFilter, config: SCStreamConfiguration) throws {
+        super.init()
+        stream = SCStream(filter: filter, configuration: config, delegate: self)
+        try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: DispatchQueue(label: "fisch.frames"))
+    }
+
+    func start() async throws { try await stream.startCapture() }
+    func stop() { stream.stopCapture { _ in } }
+
+    // Throws once the stream has died, so the loop stops instead of acting on a stale frame.
+    func latest() throws -> (image: CGImage, time: Double)? {
+        try lock.withLock {
+            if let failure { throw failure }
+            return frame
+        }
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer buffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen, buffer.isValid,
+              let info = CMSampleBufferGetSampleAttachmentsArray(buffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+              let raw = info.first?[.status] as? Int, SCFrameStatus(rawValue: raw) == .complete,
+              let pixels = buffer.imageBuffer else { return }
+        var image: CGImage?
+        VTCreateCGImageFromCVPixelBuffer(pixels, options: nil, imageOut: &image)
+        guard let image else { return }
+        let time = buffer.presentationTimeStamp.seconds
+        lock.withLock { frame = (image, time) }
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        lock.withLock { failure = error }
+    }
+}
+
+// MARK: - Reel detection
+
+// Sample a horizontal line through the reel track: a dark neutral track, the control bar and the fish marker.
+// The bar changes colour with game state (white 241 while catching, ~196 at the edge, dim see-through
+// brown when the fish is outside), so it is found as "not track, not marker" rather than by colour.
+typealias ReelReading = (fish: Double, bar: Double, barWidth: Double) // pixel positions along the strip; fish - bar is the error
+
+// One row: the bar centre plus every fish-marker candidate (blue-grey on most rods, black on some).
+// Random Rod mastery power-up boxes (dark square, grey border, a bright saturated symbol: yellow arrows, orange
+// "><", pink snowflake with green edges...) can sit on the track or on the bar. Nothing in the reel itself is that
+// saturated (white, grey, olive, dark blue-grey), so find them by box-sized clusters of such colour on any strip
+// row; returns column ranges padded to cover the whole box.
+func powerUpBoxes(_ rows: [[UInt8]]) -> [Range<Int>] {
+    guard let width = rows.first.map({ $0.count / 4 }) else { return [] }
+    var hot = [Bool](repeating: false, count: width)
+    for px in rows {
+        for x in 0..<width {
+            let (r, g, b) = (Int(px[x * 4]), Int(px[x * 4 + 1]), Int(px[x * 4 + 2]))
+            let (hi, lo) = (max(r, g, b), min(r, g, b))
+            if hi >= 150 && hi - lo >= 90 { hot[x] = true }
+        }
+    }
+    let pad = max(6, width / 50)
+    var zones: [Range<Int>] = []
+    var x = 0
+    while x < width {
+        guard hot[x] else { x += 1; continue }
+        var end = x
+        while end < width, hot[end] || (end + 1 < width && hot[end + 1]) || (end + 2 < width && hot[end + 2]) { end += 1 }
+        // Box-sized only: a wide stretch of saturated colour is scenery (lava) showing through, not a box.
+        if end - x >= 3 && end - x <= width / 12 { zones.append(max(0, x - pad)..<min(width, end + pad)) }
+        x = end + 1
+    }
+    return zones
+}
+
+func steering(_ pixels: [UInt8], boxes: [Range<Int>] = []) -> (bar: Double, markers: [Double], barWidth: Double)? {
+    let width = pixels.count / 4
+    var blueRuns: [Range<Int>] = []
+    var blueStart: Int?
+    var bar = [Bool](repeating: false, count: width)
+    var dark = 0
+    var isTrack = [Bool](repeating: false, count: width)
+    for x in 0..<width {
+        let (r, g, b) = (Int(pixels[x * 4]), Int(pixels[x * 4 + 1]), Int(pixels[x * 4 + 2]))
+        // The fish marker is a dark blue-grey (~66-70, 73-78, 88-99); bluish snow is much brighter.
+        // Some rods (e.g. Random Rod) draw it pure black instead; the track behind is never below ~18.
+        let blue = (b > 75 && b > r + 15 && g > r + 5 && b < 115) || max(r, g, b) < 12
+        // The track is see-through: ~13 over dark ground, up to ~48 over bright snow. Night water is bluer.
+        // The dimmest bar (fish outside) is ~(76,66,55), so 55-60 separates them.
+        let track = max(r, g, b) < 55 && b - r < 15
+        if track { dark += 1 }
+        isTrack[x] = track
+        bar[x] = !blue && !track && max(r, g, b) >= 60
+        if blue {
+            if blueStart == nil { blueStart = x }
+        } else if let start = blueStart {
+            blueRuns.append(start..<x)
+            blueStart = nil
+        }
+    }
+    if let blueStart { blueRuns.append(blueStart..<width) }
+    // A pure-black run only counts as the (Random Rod) marker if it stands out from both sides: on the bar or the
+    // grey track it does; in pitch-black scenery everything is that dark.
+    func brightness(_ x: Int) -> Int { x >= 0 && x < width ? Int(max(pixels[x * 4], pixels[x * 4 + 1], pixels[x * 4 + 2])) : 0 }
+    blueRuns.removeAll { run in
+        brightness(run.lowerBound + run.count / 2) < 12 && (brightness(run.lowerBound - 3) < 16 || brightness(run.upperBound + 2) < 16)
+    }
+    // A power-up box sitting on the bar splits it in two: if bar continues on both sides of a box, the box is bar.
+    for box in boxes where box.lowerBound > 0 && box.upperBound < width && bar[box.lowerBound - 1] && bar[box.upperBound] {
+        for x in box { bar[x] = true }
+    }
+    // Longest bar stretch, bridging small gaps where the marker or arrow icon sits on it.
+    let bridge = max(2, width / 50)
+    var best: Range<Int>?
+    var start: Int?, lastBar = -bridge - 1
+    for x in 0...width {
+        if x < width, bar[x] {
+            if start == nil || x - lastBar > bridge + 1 { start = x }
+            lastBar = x
+            if let s = start, (best?.count ?? 0) < x + 1 - s { best = s..<(x + 1) }
+        }
+    }
+    // Bar width follows the rod's Control stat, so accept anything from a sliver to most of the track.
+    guard let span = best, span.count >= max(8, width / 16), span.count <= width * 9 / 10,
+          dark * 10 >= (width - span.count) * 7, // the rest of the strip is the dark track
+          // ...and one continuous band, broken at most by the marker and the track's end caps.
+          // Striped floors (fish-zone decals) alternate dark and light many times.
+          trackBreaks(isTrack, outside: span) <= 3,
+          // The bar is a solid block (icons and the marker are small); a line of text is mostly gaps.
+          span.filter({ bar[$0] }).count * 4 >= span.count * 3,
+          // Real markers are ~7-9 px of a ~700 px track; 16 px black floor stripes are not.
+          // Runs touching the strip's ends are the track's end caps, not the fish.
+          case let markers = blueRuns.filter({ run in (2...max(2, width / 50)).contains(run.count) && run.lowerBound > 0 && run.upperBound < width
+                                               && !boxes.contains { $0.overlaps(run) } }) // a box's dark edges aren't the fish
+              .map({ Double($0.lowerBound + $0.upperBound - 1) / 2 }) else { return nil }
+    return (Double(span.lowerBound + span.upperBound - 1) / 2, markers, Double(span.count))
+}
+
+// Count the light interruptions (2+ px) in the dark track outside the bar.
+func trackBreaks(_ isTrack: [Bool], outside bar: Range<Int>) -> Int {
+    var breaks = 0, run = 0
+    for x in isTrack.indices where !bar.contains(x) {
+        if isTrack[x] { if run >= 2 { breaks += 1 }; run = 0 } else { run += 1 }
+    }
+    return breaks + (run >= 2 ? 1 : 0)
+}
+
+// Power-up box zones (strip columns) from the last strip read; the box's white timer bar above it can look like
+// the fish icon, so sample() ignores icons over a box.
+nonisolated(unsafe) var lastBoxZones: [Range<Int>] = []
+
+// How many strip rows agreed on the last marker (sample() uses it to settle marker/icon disagreements).
+nonisolated(unsafe) var lastMarkerRows = 0
+
+// The fish marker is a full-height line, so pick the candidate found at the same spot on most rows;
+// icons on the bar (like a black arrow) only cover some rows.
+func reelReading(_ rows: [(bar: Double, markers: [Double], barWidth: Double)], width: Int = 100,
+                 tall: ((Double) -> Bool)? = nil) -> ReelReading? {
+    // The bar is one solid block, so most rows find it in the same place; scenery (text, stripes) disagrees.
+    // Text or icons can cover a row or two, so a majority is enough; markers come only from agreeing rows.
+    let tolerance = max(4, Double(width) / 70)
+    func barSupport(_ b: Double) -> Int { rows.filter { abs($0.bar - b) <= tolerance }.count }
+    guard let barGuess = rows.map(\.bar).max(by: { barSupport($0) < barSupport($1) }),
+          barSupport(barGuess) * 2 > rows.count else { return nil }
+    let rows = rows.filter { abs($0.bar - barGuess) <= tolerance }
+    let barCentre = rows.map(\.bar).reduce(0, +) / Double(rows.count)
+    let barWidth = rows.map(\.barWidth).sorted()[rows.count / 2]
+    // The real marker is a tall line that rises above the track into the fish icon; the bar's arrow icons don't.
+    // When some candidates are tall, keep only those (dark scenes give no contrast above, so keep all then).
+    let every = rows.flatMap(\.markers)
+    let tallOnes = tall.map { isTall in every.filter(isTall) } ?? []
+    let all = tallOnes.isEmpty ? every : tallOnes
+    let voters = tallOnes.isEmpty ? rows : rows.map { ($0.bar, $0.markers.filter { m in tallOnes.contains { abs($0 - m) <= 3 } }, $0.barWidth) }
+    func support(_ x: Double) -> Int { voters.filter { $0.markers.contains { abs($0 - x) <= 3 } }.count }
+    // No marker agreed on (e.g. a black marker over a dark track): report the bar with fish = NaN.
+    guard let best = all.max(by: { support($0) < support($1) }), support(best) * 2 > rows.count else { return (.nan, barCentre, barWidth) }
+    let near = all.filter { abs($0 - best) <= 3 }
+    lastMarkerRows = support(best)
+    return (near.reduce(0, +) / Double(near.count), barCentre, barWidth)
+}
+
+func sample(_ image: CGImage) -> ReelReading? {
+    let rect = CGRect(x: Int(Double(image.width) * 0.296), y: Int(Double(image.height) * 0.842),
+                      width: Int(Double(image.width) * 0.408), height: max(5, Int(Double(image.height) * 0.027)))
+    // Two rows just above the strip, to check which marker candidates continue upward (see reelReading).
+    let above = [4, 8].compactMap { up -> [UInt8]? in
+        guard let row = image.cropping(to: CGRect(x: rect.minX, y: rect.minY - CGFloat(up), width: rect.width, height: 1)) else { return nil }
+        var px = [UInt8](repeating: 0, count: row.width * 4)
+        let drawn = px.withUnsafeMutableBytes { bytes -> Bool in
+            guard let ctx = CGContext(data: bytes.baseAddress, width: row.width, height: 1, bitsPerComponent: 8, bytesPerRow: row.width * 4,
+                                      space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return false }
+            ctx.draw(row, in: CGRect(x: 0, y: 0, width: row.width, height: 1))
+            return true
+        }
+        return drawn ? px : nil
+    }
+    func tall(_ x: Double) -> Bool {
+        // Dark at the candidate and clearly darker than a little to either side, on either row above.
+        above.contains { px in
+            func bright(_ c: Int) -> Int? { c >= 0 && c < px.count / 4 ? Int(max(px[c * 4], px[c * 4 + 1], px[c * 4 + 2])) : nil }
+            let c = Int(x.rounded())
+            guard let mid = [c - 1, c, c + 1].compactMap(bright).min(), let l = bright(c - 8), let r = bright(c + 8) else { return false }
+            return mid < 110 && mid + 30 < l && mid + 30 < r
+        }
+    }
+    guard let strip = image.cropping(to: rect), let reading = readReelStrip(strip, tall: tall) else { return nil }
+    // The light-grey fish icon above the marker is the backup when the marker is hidden (black marker over a
+    // dark track), and the tie-breaker when they disagree: in recorded frames the icon was right every time.
+    let markerRows = lastMarkerRows
+    guard let icon = fishIcon(image, strip: rect), !lastBoxZones.contains(where: { $0.contains(Int(icon)) }) else {
+        return reading.fish.isNaN ? nil : reading
+    }
+    if reading.fish.isNaN { return (icon, reading.bar, reading.barWidth) }
+    if abs(icon - reading.fish) <= 10 { return reading }
+    // They disagree. False readings sit at the strip's very ends (glows above it, the track's end caps),
+    // so trust whichever is away from the ends; if that doesn't decide, a marker on 4+ rows beats the icon.
+    let edge = Double(rect.width) * 0.035
+    func inner(_ x: Double) -> Bool { x > edge && x < Double(rect.width) - edge }
+    // The icon always sits right on the real marker; things that pass for a marker (power-up boxes, a black
+    // marker blending into a dark track) have no icon. So an icon away from the strip's ends decides.
+    if inner(icon) { return (icon, reading.bar, reading.barWidth) }
+    return inner(reading.fish) || markerRows >= 4 ? reading : (icon, reading.bar, reading.barWidth)
+}
+
+// The fish icon sits right above the marker (centre within ~2 px), light grey (~175-220, near-neutral)
+// on any background. Find an icon-sized cluster of such columns in the band above the reel strip.
+func fishIcon(_ image: CGImage, strip: CGRect) -> Double? {
+    let (x0, w) = (Int(strip.minX), Int(strip.width))
+    let (top, bottom) = (Int(Double(image.height) * 0.795), Int(strip.minY))
+    guard bottom > top, let band = image.cropping(to: CGRect(x: x0, y: top, width: w, height: bottom - top)) else { return nil }
+    let h = band.height
+    var pixels = [UInt8](repeating: 0, count: w * h * 4)
+    let counts = pixels.withUnsafeMutableBytes { bytes -> [Int] in
+        guard let ctx = CGContext(data: bytes.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                  space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return [] }
+        ctx.draw(band, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return (0..<w).map { x in
+            (0..<h).filter { y in
+                let i = (y * w + x) * 4
+                let (lo, hi) = (min(bytes[i], bytes[i + 1], bytes[i + 2]), max(bytes[i], bytes[i + 1], bytes[i + 2]))
+                return lo >= 165 && hi - lo <= 25
+            }.count
+        }
+    }
+    // Clusters of columns with some icon pixels; the icon is ~3.5% of the strip wide.
+    var best: (centre: Double, mass: Int)?
+    var x = 0
+    while x < counts.count {
+        guard counts[x] >= 3 else { x += 1; continue }
+        var end = x, mass = 0
+        while end < counts.count, counts[end] >= 3 || (end + 1 < counts.count && counts[end + 1] >= 3) { mass += counts[end]; end += 1 }
+        let width = end - x
+        if Double(width) >= Double(w) * 0.015, Double(width) <= Double(w) * 0.07, mass > best?.mass ?? 0 {
+            best = (Double(x + end - 1) / 2, mass)
+        }
+        x = end + 1
+    }
+    return best?.centre
+}
+
+func readReelStrip(_ strip: CGImage, tall: ((Double) -> Bool)? = nil) -> ReelReading? {
+    let stride = strip.width * 4
+    var pixels = [UInt8](repeating: 0, count: stride * strip.height)
+    let rows = pixels.withUnsafeMutableBytes { bytes -> [(bar: Double, markers: [Double], barWidth: Double)] in
+        guard let ctx = CGContext(data: bytes.baseAddress, width: strip.width, height: strip.height,
+                                  bitsPerComponent: 8, bytesPerRow: stride,
+                                  space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return [] }
+        ctx.draw(strip, in: CGRect(x: 0, y: 0, width: strip.width, height: strip.height))
+        let lines = (0..<5).map { index -> [UInt8] in
+            let offset = ((index * 2 + 1) * strip.height / 10) * stride
+            return Array(bytes[offset..<(offset + stride)])
+        }
+        let boxes = powerUpBoxes(lines)
+        lastBoxZones = boxes
+        return lines.compactMap { steering($0, boxes: boxes) }
+    }
+    guard rows.count >= 2 else { return nil }
+    return reelReading(rows, width: strip.width, tall: tall)
+}
+
+// MARK: - Reel steering
+
+// Reel minigame, measured live: holding pushes the bar right at ~1.32 track-widths/s², releasing pulls it
+// left at ~1.35, and input takes ~0.14 s (0.07-0.25 s) to act. Toggling fast with a held fraction averages
+// out that uneven delay; the fraction rises with how far the fish leads and falls with the bar's speed.
+// Rods differ (Artisan: ~+1.03 / -1.50), so `trim` (integral of the error) learns the hover level per reel.
+// The error and speed fed in are *predicted* for when this input lands (see predictReel), so the gains can be
+// stiff. Tuned in a simulator replaying recorded fish paths: on a bar of +-60 px the fish stays inside 82% of
+// the time vs 73% with plain look-ahead (+-103 px: 96% vs 94%).
+func reelDuty(error: Double, barSpeed: Double, trim: Double, barWidth: Double = 0.2) -> Double {
+    // A narrow bar needs tighter centering and more braking to avoid oscillating across the fish.
+    let gain = min(1.6, max(1, 0.2 / max(barWidth, 0.01)))
+    return min(1, max(0, 0.505 + gain * (16 * error - 4 * sqrt(gain) * barSpeed) + trim))
+}
+
+// Where bar and fish will be when an input sent now reaches the game (~0.14 s), in track widths.
+// Fits position and speed over the last readings, then plays forward the inputs already sent but not landed,
+// using average rod physics (hold +1.18, release -1.42 track-widths/s^2; rods differ, `trim` absorbs the rest).
+struct BarPhysics { var push = 1.18, pull = 1.42, drag = 1.0 } // track widths/s^2, and 1/s
+
+func predictReel(history: [(t: Double, bar: Double, fish: Double)], sent: [(t: Double, held: Bool)], now: Double,
+                 physics: BarPhysics = BarPhysics()) -> (error: Double, barSpeed: Double) {
+    let lag = 0.14
+    guard let last = history.last else { return (0, 0) }
+    var (bar, fish, barSpeed, fishSpeed) = (last.bar, last.fish, 0.0, 0.0)
+    if history.count >= 3 {
+        barSpeed = slope(history.map { ($0.t, $0.bar) })
+        fishSpeed = slope(history.map { ($0.t, $0.fish) })
+        let meanT = history.map(\.t).reduce(0, +) / Double(history.count)
+        bar = history.map(\.bar).reduce(0, +) / Double(history.count) + barSpeed * (now - meanT)
+        fish = history.map(\.fish).reduce(0, +) / Double(history.count) + fishSpeed * (now - meanT)
+    }
+    var t = now
+    while t < now + lag {
+        let held = sent.last { $0.t <= t - lag }?.held ?? false
+        barSpeed += ((held ? physics.push : -physics.pull) - physics.drag * barSpeed) * 0.004
+        bar += barSpeed * 0.004
+        t += 0.004
+    }
+    let target = min(1, max(0, fish + fishSpeed * lag))
+    return (target - bar, barSpeed)
+}
+
+// Rods differ a lot (Plastic ~+1.32/-1.35, Artisan ~+1.03/-1.50, Random Rod ~+0.83/-0.80 with drag ~3/s),
+// so measure the rod during the reel: fit acceleration over short windows of bar positions against how much
+// of the window the button was held (0.14 s earlier) and the bar's speed. Returns nil until there's enough data.
+func fitBarPhysics(_ bars: [(t: Double, bar: Double)], sent: [(t: Double, held: Bool)]) -> BarPhysics? {
+    var rows: [(held: Double, speed: Double, accel: Double)] = []
+    var i = 0
+    while i + 6 < bars.count {
+        let window = Array(bars[i...(i + 6)])
+        i += 3
+        guard let first = window.first, let last = window.last, last.t - first.t <= 0.3,
+              window.allSatisfy({ (0.06...0.94).contains($0.bar) }) else { continue } // ends clamp the bar
+        // Quadratic fit bar = a + b*t + c*t^2 via normal equations (3x3).
+        let ts = window.map { $0.t - first.t }, ys = window.map(\.bar)
+        func sum(_ f: (Int) -> Double) -> Double { (0..<ts.count).map(f).reduce(0, +) }
+        let m = [[Double(ts.count), sum { ts[$0] }, sum { ts[$0] * ts[$0] }],
+                 [sum { ts[$0] }, sum { ts[$0] * ts[$0] }, sum { pow(ts[$0], 3) }],
+                 [sum { ts[$0] * ts[$0] }, sum { pow(ts[$0], 3) }, sum { pow(ts[$0], 4) }]]
+        let r = [sum { ys[$0] }, sum { ts[$0] * ys[$0] }, sum { ts[$0] * ts[$0] * ys[$0] }]
+        guard let q = solve3(m, r) else { continue }
+        let mid = (ts.first! + ts.last!) / 2
+        let steps = Array(stride(from: first.t, through: last.t, by: 0.01))
+        let heldShare = Double(steps.filter { t in sent.last { $0.t <= t - 0.14 }?.held ?? false }.count) / Double(max(1, steps.count))
+        rows.append((heldShare, q[1] + 2 * q[2] * mid, 2 * q[2]))
+    }
+    guard rows.count >= 25 else { return nil }
+    // accel = -pull + (push + pull) * held - drag * speed
+    let fit = solve3([[Double(rows.count), rows.map(\.held).reduce(0, +), rows.map(\.speed).reduce(0, +)],
+                      [rows.map(\.held).reduce(0, +), rows.map { $0.held * $0.held }.reduce(0, +), rows.map { $0.held * $0.speed }.reduce(0, +)],
+                      [rows.map(\.speed).reduce(0, +), rows.map { $0.held * $0.speed }.reduce(0, +), rows.map { $0.speed * $0.speed }.reduce(0, +)]],
+                     [rows.map(\.accel).reduce(0, +), rows.map { $0.held * $0.accel }.reduce(0, +), rows.map { $0.speed * $0.accel }.reduce(0, +)])
+    guard let fit else { return nil }
+    let physics = BarPhysics(push: fit[0] + fit[1], pull: -fit[0], drag: -fit[2])
+    // Reject nonsense from a bad patch of readings.
+    guard (0.3...3).contains(physics.push), (0.3...3).contains(physics.pull), (-0.5...8).contains(physics.drag) else { return nil }
+    return physics
+}
+
+func solve3(_ m: [[Double]], _ r: [Double]) -> [Double]? {
+    var a = m, b = r
+    for c in 0..<3 {
+        guard let p = (c..<3).max(by: { abs(a[$0][c]) < abs(a[$1][c]) }), abs(a[p][c]) > 1e-12 else { return nil }
+        a.swapAt(c, p); b.swapAt(c, p)
+        for row in (c + 1)..<3 {
+            let f = a[row][c] / a[c][c]
+            for k in c..<3 { a[row][k] -= f * a[c][k] }
+            b[row] -= f * b[c]
+        }
+    }
+    var x = [0.0, 0.0, 0.0]
+    for row in (0..<3).reversed() { x[row] = (b[row] - ((row + 1)..<3).map { a[row][$0] * x[$0] }.reduce(0, +)) / a[row][row] }
+    return x
+}
+
+// Least-squares slope of y over t.
+func slope(_ points: [(t: Double, y: Double)]) -> Double {
+    let n = Double(points.count)
+    let (mt, my) = (points.map(\.t).reduce(0, +) / n, points.map(\.y).reduce(0, +) / n)
+    let den = points.map { ($0.t - mt) * ($0.t - mt) }.reduce(0, +)
+    return den > 0 ? points.map { ($0.t - mt) * ($0.y - my) }.reduce(0, +) / den : 0
+}
+
+// MARK: - Cast and shake detection
+
+// The meter rises in steps of ~9% (…, 82, 90, 97%) and PERFECT is only the top step; the one below gives
+// Amazing. A full meter reads ~0.95-0.97 (the cap and the gap under it never fill), so release on the top step.
+let castTarget = 0.94
+
+// A real cast meter climbs: at least 3 readings, a rise of 10%+, and mostly rising up to its highest point.
+func meterClimbs(_ readings: [(value: Double, time: Double)]) -> Bool {
+    let values = readings.map(\.value)
+    guard values.count >= 3, let top = values.indices.max(by: { values[$0] < values[$1] }),
+          values[top] - (values.min() ?? 0) >= 0.1, top >= 2 else { return false }
+    let steps = Array(zip(values[..<top], values[1...top]))
+    return steps.filter { $1 > $0 }.count * 10 >= steps.count * 6
+}
+
+// Cast meter: thin bar beside the character with a green cap on top, white fill rising from the bottom,
+// and a black outline. Measured from the bar itself, so camera angle and window size don't matter.
+func castFill(_ image: CGImage) -> Double? { castFills(image).first?.fill }
+
+// Every meter-like candidate in the frame (top to bottom). Catch-celebration graphics (XP bar, level number,
+// weapon glow) can look like a meter in a single frame and sit above the real one, so the caster follows each
+// candidate over time and locks onto the one whose fill actually rises.
+func castFills(_ image: CGImage) -> [(x: Int, y: Int, fill: Double)] {
+    // Starts below the catch popup (XP bar and level number at ~21-27% of the height, which animate and "climb");
+    // the meter's top has been at 33-48% in every recording.
+    let region = CGRect(x: Int(Double(image.width) * 0.35), y: Int(Double(image.height) * 0.28),
+                        width: Int(Double(image.width) * 0.40), height: Int(Double(image.height) * 0.57))
+    guard let crop = image.cropping(to: region) else { return [] }
+    var found: [(x: Int, y: Int, fill: Double)] = []
+    let (w, h) = (crop.width, crop.height)
+    var pixels = [UInt8](repeating: 0, count: w * h * 4)
+    let maxLength = image.height * 2 / 5
+    return pixels.withUnsafeMutableBytes { bytes in
+        guard let ctx = CGContext(data: bytes.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                  space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return [] }
+        ctx.draw(crop, in: CGRect(x: 0, y: 0, width: w, height: h))
+        func rgb(_ x: Int, _ y: Int) -> (Int, Int, Int) {
+            let i = (y * w + x) * 4
+            return (Int(bytes[i]), Int(bytes[i + 1]), Int(bytes[i + 2]))
+        }
+        // The meter is see-through: over bright sky its cap fades to ~(92,123,85) and its track to ~(74,80,96).
+        func green(_ x: Int, _ y: Int) -> Bool { let (r, g, b) = rgb(x, y); return g > 100 && g - r > 20 && g - b > 25 }
+        // Fill is white with a moving gray shine band (down to ~130); the empty track is below 60.
+        func white(_ x: Int, _ y: Int) -> Bool { let (r, g, b) = rgb(x, y); return min(r, g, b) > 110 && max(r, g, b) - min(r, g, b) < 30 }
+        func dark(_ x: Int, _ y: Int) -> Bool { let (r, g, b) = rgb(x, y); return max(r, g, b) < 90 }
+        for y in 0..<h {
+            for x in 2..<max(2, w - 2) where green(x - 2, y) && green(x, y) && green(x + 2, y) {
+                // The cap is only as wide as the bar (~8 px at 1x); wider green is scenery like fish-zone stripes.
+                var (left, right) = (x, x)
+                while left > 0, green(left - 1, y) { left -= 1 }
+                while right < w - 1, green(right + 1, y) { right += 1 }
+                guard right - left + 1 <= max(12, image.height / 60) else { continue }
+                // Walk down the column: green cap, dark empty track, white fill, black outline.
+                var row = y
+                while row < h, green(x, row) { row += 1 }
+                // The fill is the white run that ends on the bar's dark bottom outline.
+                let start = row + max(2, h / 400) // the cap blends into the track over a row or two
+                var (fillTop, bottom, runTop) = (-1, -1, -1)
+                var r = start
+                while r < h - 1, r - y <= maxLength {
+                    if white(x, r) {
+                        if runTop < 0 { runTop = r }
+                    } else {
+                        // Longest such run: small white bits under the bar (the character) can also end on dark.
+                        // The bottom outline is see-through too (~118 over bright sky), so "clearly darker" is enough.
+                        func edge(_ yy: Int) -> Bool { yy < h && { let (a, b, c) = rgb(x, yy); return max(a, b, c) < 125 }() }
+                        if runTop >= 0, r - runTop > bottom - fillTop, edge(r) || edge(r + 1) || edge(r + 2) { (fillTop, bottom) = (runTop, r) }
+                        runTop = -1
+                    }
+                    r += 1
+                }
+                // The bar is ~21% of the window tall.
+                // Under ~6% is useless for timing and is what scenery slivers (green labels, weapon glow) produce.
+                guard bottom - fillTop >= max(3, (bottom - y) / 16), fillTop >= start, bottom - y >= image.height / 10 else { continue }
+                // Above the fill is the empty track: mostly darker than the fill (see-through, with stray effects
+                // like smoke drifting over it). Scenery in between means this isn't the meter.
+                let trackRows = start..<fillTop
+                let trackish = trackRows.filter { let (r, g, b) = rgb(x, $0); return max(r, g, b) < 140 && !white(x, $0) }.count
+                guard trackish * 10 >= trackRows.count * 7 else { continue }
+                // The fill is a narrow, straight vertical strip with the bar's outline on both sides, checked at three
+                // heights: white scenery is wider and glows (e.g. a weapon) run diagonally.
+                let reach = max(14, h / 60)
+                func strip(at row: Int) -> Bool {
+                    guard white(x, row) else { return false }
+                    // Relative to the fill: over bright sky the see-through outline is still ~45+ darker than the fill.
+                    let fillLow = { let (a, b, c) = rgb(x, row); return min(a, b, c) }()
+                    func edge(_ step: Int) -> Bool {
+                        var k = 1
+                        while k <= reach, x + step * k > 0, x + step * k < w - 1,
+                              { let (a, b, c) = rgb(x + step * k, row); return min(a, b, c) >= fillLow - 45 }() { k += 1 }
+                        return k <= reach
+                    }
+                    return edge(-1) && edge(1)
+                }
+                let quarter = (bottom - fillTop) / 4
+                guard strip(at: fillTop + quarter), strip(at: (fillTop + bottom) / 2), strip(at: bottom - 1 - quarter) else { continue }
+                let (ax, ay) = (x + Int(region.minX), y + Int(region.minY))
+                if !found.contains(where: { abs($0.x - ax) <= 12 && abs($0.y - ay) <= 12 }) {
+                    found.append((ax, ay, Double(bottom - fillTop) / Double(bottom - y)))
+                }
+            }
+        }
+        return found
+    }
+}
+
+// Finds the SHAKE button: a thin white ring with a dark rim just outside it and white "SHAKE" text in the middle.
+// The disk itself is see-through, so it is matched by ring and text only, whatever is behind it.
+func shakeButton(_ image: CGImage) -> CGPoint? {
+    let (w, h) = (image.width, image.height)
+    var pixels = [UInt8](repeating: 0, count: w * h * 4)
+    return pixels.withUnsafeMutableBytes { bytes -> CGPoint? in
+        guard let ctx = CGContext(data: bytes.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                  space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        // Per pixel: darkest and brightest channel, plus whether it's a light neutral (ring, text).
+        // The ring blurs to ~117 at 1x at night; over bright sand the see-through rim reaches ~95,
+        // so the ring is told apart by contrast (30+ brighter than the rim) rather than a fixed cutoff.
+        var lo = [UInt8](repeating: 0, count: w * h), hi = lo, mean = lo
+        var light = [Bool](repeating: false, count: w * h)
+        for i in 0..<(w * h) {
+            let (r, g, b) = (bytes[i * 4], bytes[i * 4 + 1], bytes[i * 4 + 2])
+            (lo[i], hi[i]) = (min(r, g, b), max(r, g, b))
+            mean[i] = UInt8((Int(r) + Int(g) + Int(b)) / 3)
+            light[i] = lo[i] > 80 && hi[i] - lo[i] < 60 // the thin ring picks up colour from red/orange scenes (~159,126,112)
+        }
+        // Ring radius is ~5.3% of window height; allow for other UI scales.
+        let (rMin, rMax) = (max(6, h * 35 / 1000), max(10, h * 75 / 1000))
+        let rim = max(2, rMax / 8)
+        let thin = max(3, h / 300) // ring thickness allowance: ~1-2 px at 1x, more on retina captures
+        let directions = (0..<24).map { (cos(Double($0) * .pi / 12), sin(Double($0) * .pi / 12)) }
+        var best: (center: CGPoint, hits: Int)?
+        // Skip Roblox's top bar (round menu buttons) and the hotbar: real shakes appeared at 18-82% of the height.
+        for cy in stride(from: max(rMax + rim, h / 10), to: min(h - rMax - rim, h * 9 / 10), by: max(2, rMin / 4)) {
+            for cx in stride(from: rMax + rim, to: w - rMax - rim, by: max(2, rMin / 4)) {
+                // Every light pixel with a clearly darker pixel just outside it is a ring candidate.
+                var candidates: [[Int]] = []
+                var misses = 0
+                for (dx, dy) in directions {
+                    func at(_ d: Int) -> Int { (cy + Int(dy * Double(d))) * w + cx + Int(dx * Double(d)) }
+                    let found = (rMin...rMax).filter { d in
+                        let i = at(d)
+                        // Average brightness, so tinted scenes work: over lava the rim is ~(84,26,0), the ring ~(159,126,112).
+                        func darker(_ o: Int) -> Bool { hi[o] < 130 && Int(mean[o]) + 40 < Int(mean[i]) }
+                        // The ring is a thin line with dark on both sides: the rim outside and the disk inside.
+                        // Thick bright bands (zone stripes, sand) don't have dark right behind them.
+                        return light[i] && (d + 1...d + rim).contains { darker(at($0)) }
+                            && (max(rMin, d - thin)...d).contains { darker(at($0)) }
+                    }
+                    if found.isEmpty { misses += 1; if misses > 6 { break } }
+                    candidates.append(found)
+                }
+                guard misses <= 6 else { continue }
+                // The ring is the one radius most directions agree on; text, sparkles and textured ground don't.
+                // Grid centres are up to ~0.7 step off the true centre, so ring distances vary by that much.
+                let slack = max(3, rMin / 4 * 3 / 4 + 2)
+                guard let ringRadius = (rMin...rMax).max(by: { a, b in
+                    candidates.filter { $0.contains { abs($0 - a) <= slack } }.count < candidates.filter { $0.contains { abs($0 - b) <= slack } }.count
+                }) else { continue }
+                var hits: [(Double, Double)] = []
+                for ((dx, dy), found) in zip(directions, candidates) {
+                    guard let d = found.min(by: { abs($0 - ringRadius) < abs($1 - ringRadius) }), abs(d - ringRadius) <= slack else { continue }
+                    hits.append((Double(cx) + dx * Double(d), Double(cy) + dy * Double(d)))
+                }
+                guard hits.count >= 18, hits.count > best?.hits ?? 0 else { continue }
+                // Refine to the middle of the ring hits.
+                let center = CGPoint(x: hits.map(\.0).reduce(0, +) / Double(hits.count),
+                                     y: hits.map(\.1).reduce(0, +) / Double(hits.count))
+                let radius = hits.map { hypot($0.0 - center.x, $0.1 - center.y) }.reduce(0, +) / Double(hits.count)
+                // A real ring is round: most hits sit at the same distance (stripes and edges don't).
+                let round = hits.filter { abs(hypot($0.0 - center.x, $0.1 - center.y) - radius) < radius * 0.12 }.count
+                // The disk darkens whatever is behind it, above and below the text.
+                let inside = (0..<16).filter { k in
+                    let angle = Double(k) * .pi / 8
+                    guard abs(sin(angle)) > 0.5 else { return false }
+                    let (x, y) = (Int(center.x + cos(angle) * radius * 0.55), Int(center.y + sin(angle) * radius * 0.55))
+                    let i = (y * w + x) * 4
+                    return max(bytes[i], bytes[i + 1], bytes[i + 2]) < 120
+                }.count
+                guard round >= 16, inside >= 8 else { continue } // 10 samples lie off the text band
+                let (tx, ty) = (Int(radius * 0.6), max(1, Int(radius * 0.12)))
+                var text = 0
+                for y in (Int(center.y) - ty)...(Int(center.y) + ty) {
+                    for x in (Int(center.x) - tx)...(Int(center.x) + tx) where light[y * w + x] { text += 1 }
+                }
+                if text * 25 >= (2 * tx + 1) * (2 * ty + 1) { best = (center, hits.count) } // text covers >= 4%
+            }
+        }
+        return best?.center
+    }
+}
+
+// Debug aid for tuning: FISCH_DEBUG=<folder> logs meter readings and saves frames around each cast.
+let debugDir = ProcessInfo.processInfo.environment["FISCH_DEBUG"]
+
+func saveDebug(_ image: CGImage, _ name: String) {
+    guard let debugDir else { return }
+    // Encoding a full-size PNG takes ~100 ms; doing it off the loop keeps debug runs timed like normal ones.
+    DispatchQueue.global(qos: .utility).async {
+        guard let out = CGImageDestinationCreateWithURL(URL(fileURLWithPath: debugDir).appendingPathComponent(name + ".png") as CFURL,
+                                                        "public.png" as CFString, 1, nil) else { return }
+        CGImageDestinationAddImage(out, image, nil)
+        CGImageDestinationFinalize(out)
+    }
+}
+
+// MARK: - Mouse input
+
+// Clicks must land on Roblox: always-on-top overlays (e.g. a floating chat window) would take focus and stop the macro.
+func uncoveredPoint(in frame: CGRect, pid: pid_t) -> (point: CGPoint, covers: [CGRect]) {
+    let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] ?? []
+    // The list is front to back, so everything before Roblox's own window is on top of it.
+    let above = windows.prefix { $0[kCGWindowOwnerPID as String] as? pid_t != pid }.compactMap { window -> (String, CGRect)? in
+        guard let bounds = window[kCGWindowBounds as String] as? NSDictionary,
+              let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary), rect.intersects(frame),
+              (window[kCGWindowAlpha as String] as? Double ?? 1) > 0,
+              // Level 20+ is the Dock, menu bar and screen overlays, which let clicks through.
+              (window[kCGWindowLayer as String] as? Int ?? 0) < 20 else { return nil }
+        return (window[kCGWindowOwnerName as String] as? String ?? "another app", rect)
+    }
+    for (name, _) in above { print("Note: \(name) has a window over Roblox; shake buttons under it are clicked directly.") }
+    let candidates = [(0.5, 0.5), (0.25, 0.5), (0.75, 0.5), (0.25, 0.75), (0.75, 0.75), (0.15, 0.6)]
+    let points = candidates.map { CGPoint(x: frame.minX + frame.width * $0.0, y: frame.minY + frame.height * $0.1) }
+    return (points.first { point in !above.contains { $0.1.contains(point) } } ?? points[0], above.map(\.1))
+}
+
+nonisolated(unsafe) var robloxWindowID: CGWindowID = 0
+
+// Roblox UI navigation (toggled with \) puts a light-blue selection ring (~115,205,255) just outside the selected
+// button. Enter then presses it, wherever it is on screen and whatever covers it.
+func shakeSelected(_ image: CGImage, at centre: CGPoint) -> Bool {
+    let r0 = Double(image.height) * 0.05 // ring radius ~52 px at 984 high; the selection band sits at ~1.05-1.35x
+    let box = CGRect(x: centre.x - r0 * 1.6, y: centre.y - r0 * 1.6, width: r0 * 3.2, height: r0 * 3.2)
+        .intersection(CGRect(x: 0, y: 0, width: image.width, height: image.height)).integral
+    guard let crop = image.cropping(to: box) else { return false }
+    let (w, h) = (crop.width, crop.height)
+    var px = [UInt8](repeating: 0, count: w * h * 4)
+    let drawn = px.withUnsafeMutableBytes { bytes -> Bool in
+        guard let ctx = CGContext(data: bytes.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                  space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return false }
+        ctx.draw(crop, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return true
+    }
+    guard drawn else { return false }
+    let (cx, cy) = (centre.x - box.minX, centre.y - box.minY)
+    let hits = (0..<16).filter { k in
+        let a = Double(k) * .pi / 8
+        return stride(from: r0 * 0.95, through: r0 * 1.45, by: 1).contains { d in
+            let (x, y) = (Int(cx + cos(a) * d), Int(cy + sin(a) * d))
+            guard x >= 0, y >= 0, x < w, y < h else { return false }
+            let i = (y * w + x) * 4
+            let (r, g, b) = (Int(px[i]), Int(px[i + 1]), Int(px[i + 2]))
+            return b > 200 && g > 150 && r < 170 && b - r > 70
+        }
+    }.count
+    return hits >= 10
+}
+
+func pressKey(_ code: CGKeyCode, pid: pid_t) {
+    lastInputTime = Date()
+    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+    for down in [true, false] {
+        CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)?.post(tap: .cghidEventTap)
+        usleep(20_000)
+    }
+}
+
+func click(at point: CGPoint, pid: pid_t, direct: Bool = false) async {
+    lastInputTime = Date()
+    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+    // Roblox reads input once per game frame, so move, press and release on separate frames.
+    // `direct` sends the events to Roblox itself instead of the window under the cursor, for spots covered by
+    // an always-on-top window (e.g. a floating chat window) that would otherwise take the click and the focus.
+    func send(_ type: CGEventType) {
+        guard let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: .left) else { return }
+        event.flags = []
+        if direct {
+            // Tag the event with Roblox's window so it is handled as a click on that window, not dropped.
+            event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(robloxWindowID))
+            event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(robloxWindowID))
+            event.postToPid(pid)
+        } else {
+            event.post(tap: .cghidEventTap)
+        }
+    }
+    if direct { CGWarpMouseCursorPosition(point) } // Roblox may read the cursor position itself
+    send(.mouseMoved)
+    try? await Task.sleep(for: .milliseconds(30))
+    send(.leftMouseDown)
+    try? await Task.sleep(for: .milliseconds(30))
+    send(.leftMouseUp)
+}
+
+// Anti-idle: Roblox kicks after ~20 min without input. Every input the macro sends stamps this; if 4 minutes pass
+// with none (macro stalled, stopped, or waiting at its prompt), a 1 px mouse nudge keeps the session alive.
+nonisolated(unsafe) var lastInputTime = Date()
+
+func startAntiIdle() {
+    let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+    timer.schedule(deadline: .now() + 30, repeating: 30)
+    timer.setEventHandler {
+        guard Date().timeIntervalSince(lastInputTime) >= 240, let here = CGEvent(source: nil)?.location else { return }
+        // Nudge the real cursor 1 px and back.
+        for point in [CGPoint(x: here.x + 1, y: here.y), here] {
+            CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left)?
+                .post(tap: .cghidEventTap)
+            usleep(50_000)
+        }
+        // And a jump (Space), but only into Roblox: in another app it would type a space.
+        if let roblox = NSRunningApplication.runningApplications(withBundleIdentifier: "com.roblox.RobloxPlayer").first {
+            pressKey(49, pid: roblox.processIdentifier) // does nothing unless Roblox is in front
+        }
+        lastInputTime = Date()
+        print("Anti-idle: nudged the mouse and jumped.")
+    }
+    timer.resume()
+    antiIdleTimer = timer
+}
+nonisolated(unsafe) var antiIdleTimer: DispatchSourceTimer?
+
+func mouse(_ down: Bool, at point: CGPoint, pid: pid_t) {
+    lastInputTime = Date()
+    let event = CGEvent(mouseEventSource: nil, mouseType: down ? .leftMouseDown : .leftMouseUp,
+            mouseCursorPosition: point, mouseButton: .left)
+    event?.flags = []
+    if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+        event?.post(tap: .cghidEventTap)
+    } else if !down {
+        event?.postToPid(pid)
+    }
+}
+
+// MARK: - Command line and fishing loop
+
+@MainActor
+func run() async {
+    setvbuf(stdout, nil, _IOLBF, 0) // keep logs live when output goes to a file
+    if CommandLine.arguments.contains("--self-test") {
+        func px(_ rgb: [UInt8], _ n: Int) -> [UInt8] { Array(repeating: rgb + [255], count: n).flatMap { $0 } }
+        func error(_ row: [UInt8]) -> Double? { steering(row).flatMap { reelReading([$0]) }.map { $0.fish - $0.bar }.flatMap { $0.isNaN ? nil : $0 } }
+        let (track, blue) = ([UInt8]([12, 10, 11]), [UInt8]([64, 78, 99]))
+        // Bar 40-59, marker 60-61 just right of it: offset (60+61-40-59)/2 = 11, for every bar colour.
+        for barColour: [UInt8] in [[241, 241, 241], [196, 195, 195], [76, 66, 55]] {
+            precondition(error(px(track, 40) + px(barColour, 20) + px(blue, 2) + px(track, 38)) == 11)
+        }
+        // Marker inside the bar: the bar still spans 40-59.
+        precondition(error(px(track, 40) + px([241, 241, 241], 10) + px(blue, 2) + px([241, 241, 241], 8) + px(track, 40)) == 1)
+        precondition(error(px(track, 40) + px(blue, 2) + px([241, 241, 241], 20) + px(track, 38)) == -11)
+        precondition(error(px(track, 40) + px([241, 241, 241], 20) + px(track, 40)) == nil) // no marker
+        let stripes = (0..<8).flatMap { _ in px(track, 3) + px([150, 140, 160], 2) } // striped floor decal
+        precondition(error(stripes + px([241, 241, 241], 20) + px(blue, 2) + stripes + px(track, 2)) == nil)
+        precondition(error(px([38, 40, 48], 40) + px([241, 241, 241], 20) + px(blue, 2) + px([38, 40, 48], 38)) == 11) // track over snow
+        // Random Rod: black marker; a black arrow icon on the bar shows on some rows only.
+        precondition(error(px([28, 24, 24], 10) + px([255, 255, 255], 20) + px([28, 24, 24], 40) + px([0, 0, 0], 2) + px([28, 24, 24], 28)) == 51)
+        let plain = px([28, 24, 24], 10) + px([255, 255, 255], 20) + px([28, 24, 24], 40) + px([0, 0, 0], 2) + px([28, 24, 24], 28)
+        let arrow = px([28, 24, 24], 10) + px([255, 255, 255], 4) + px([0, 0, 0], 2) + px([255, 255, 255], 14) + px([28, 24, 24], 40) + px([0, 0, 0], 2) + px([28, 24, 24], 28)
+        let rows = [plain, arrow, plain, arrow, plain].compactMap { steering($0) }
+        precondition(reelReading(rows).map { $0.fish - $0.bar } == 51) // marker at 70.5, bar 10-29; arrow ignored
+        // Power-up box (dark, orange symbol) on the bar: bar still spans 10-49 and the box's dark edge isn't the fish.
+        let boxRow = px([28, 24, 24], 10) + px([255, 255, 255], 12) + px([12, 10, 10], 4) + px([240, 140, 40], 4) + px([12, 10, 10], 4)
+            + px([255, 255, 255], 16) + px([28, 24, 24], 20) + px([0, 0, 0], 2) + px([28, 24, 24], 28)
+        let boxed = steering(boxRow, boxes: powerUpBoxes([boxRow]))
+        precondition(boxed.flatMap { reelReading([$0]) }.map { $0.fish - $0.bar } == 41) // fish 70.5, bar centre 29.5
+        precondition(error(px(track, 45) + px([241, 241, 241], 9) + px(blue, 2) + px(track, 44)) == 5.5) // narrow bar (low Control)
+        precondition(error(px(track, 5) + px([241, 241, 241], 80) + px(blue, 2) + px(track, 13)) == 41) // wide bar (high Control)
+        precondition(error(px([200, 190, 180], 98) + px(blue, 2)) == nil) // bright scene, no track
+        precondition(error(px([20, 22, 62], 40) + px([241, 241, 241], 20) + px(blue, 2) + px([20, 22, 62], 38)) == nil) // night water
+        precondition(error(px(track, 40) + px([241, 241, 241], 20) + px(blue, 12) + px(track, 28)) == nil) // marker too wide
+        precondition(abs(reelDuty(error: 0, barSpeed: 0, trim: 0) - 0.505) < 1e-9) // hover in place
+        precondition(reelDuty(error: 0.2, barSpeed: 0, trim: 0) == 1 && reelDuty(error: -0.2, barSpeed: 0, trim: 0) == 0)
+        precondition(reelDuty(error: 0.05, barSpeed: 0.5, trim: 0) < 0.505) // closing in fast: brake early
+        precondition(abs(reelDuty(error: 0, barSpeed: 0, trim: 0.09) - 0.595) < 1e-9) // weak-push rod hovers higher
+        precondition(reelReading(rows)?.barWidth == 20)
+        precondition(reelDuty(error: 0.01, barSpeed: 0, trim: 0, barWidth: 0.05) >
+                     reelDuty(error: 0.01, barSpeed: 0, trim: 0))
+        precondition(reelDuty(error: 0.02, barSpeed: 0.08, trim: 0, barWidth: 0.05) < 0.505)
+        // Bar still, nothing held for a while: in 0.14 s it sags 0.5 * 1.42 * 0.14^2 ~ 0.014 track widths.
+        let still = (0..<5).map { (t: Double($0) * 0.02, bar: 0.5, fish: 0.5) }
+        let sag = predictReel(history: still, sent: [(-1, false)], now: 0.08)
+        precondition(abs(sag.error - 0.0139) < 0.001 && sag.barSpeed < 0)
+        // A press already in flight is counted: same scene, held since 0.2 s ago -> bar rises instead.
+        precondition(predictReel(history: still, sent: [(-1, false), (-0.2, true)], now: 0.08).error < 0)
+        // Physics fit recovers a weak, draggy rod (push 0.8, pull 0.9, drag 3) from 4 s of toggling at 30 fps.
+        var (pos, spd, simSent, simBars) = (0.5, 0.0, [(t: Double, held: Bool)](), [(t: Double, bar: Double)]())
+        for step in 0..<4000 {
+            let t = Double(step) * 0.001
+            if step % 350 == 0 { simSent.append((t, (step / 350) % 2 == 0)) }
+            let held = simSent.last { $0.t <= t - 0.14 }?.held ?? false
+            spd += ((held ? 0.8 : -0.9) - 3 * spd) * 0.001
+            pos += spd * 0.001
+            if step % 33 == 0 { simBars.append((t, pos)) }
+        }
+        if let rod = fitBarPhysics(simBars, sent: simSent) {
+            precondition(abs(rod.push - 0.8) < 0.15 && abs(rod.pull - 0.9) < 0.15 && abs(rod.drag - 3) < 1, "\(rod)")
+        } else { preconditionFailure("physics fit failed") }
+        precondition(abs(slope([(0, 1), (1, 3), (2, 5)]) - 2) < 1e-9)
+        precondition(meterClimbs([(0.1, 0), (0.2, 1), (0.35, 2), (0.5, 3)]))      // real meter
+        precondition(!meterClimbs([(0.1, 0), (0.1, 1), (0.1, 2), (0.11, 3)]))     // static XP bar
+        precondition(!meterClimbs([(0.7, 0), (0.1, 1), (0.6, 2), (0.05, 3)]))     // flickering glow
+        print("Steering checks passed.")
+        return
+    }
+    if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--check-reel-image" {
+        let url = URL(fileURLWithPath: CommandLine.arguments[2])
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+              let strip = image.cropping(to: CGRect(x: 23, y: 286, width: 1382, height: 52)),
+              let error = readReelStrip(strip).map({ $0.fish - $0.bar }), abs(error - 13) <= 5 else {
+            print("Could not read the reel marker from the supplied screenshot.")
+            exit(1)
+        }
+        print("Reel screenshot check passed. Marker offset: \(error) px.")
+        return
+    }
+    if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--check-cast-image" {
+        let url = URL(fileURLWithPath: CommandLine.arguments[2])
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+              let fill = castFill(image) else { exit(1) }
+        print("Cast fill: \(Int(fill * 100))%")
+        return
+    }
+    if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--check-shake-selected" {
+        let url = URL(fileURLWithPath: CommandLine.arguments[2])
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil), let button = shakeButton(image) else {
+            print("No shake button found.")
+            exit(1)
+        }
+        print("Shake at \(Int(button.x)), \(Int(button.y)): \(shakeSelected(image, at: button) ? "selected" : "not selected").")
+        return
+    }
+    if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--check-shake-image" {
+        let url = URL(fileURLWithPath: CommandLine.arguments[2])
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+              let button = shakeButton(image) else {
+            print("No shake button found.")
+            exit(1)
+        }
+        print("Shake button at \(Int(button.x)), \(Int(button.y)).")
+        return
+    }
+    let screenAllowed = CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess()
+    let accessibilityAllowed = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+    if !screenAllowed { print("Missing Screen Recording permission.") }
+    if !accessibilityAllowed { print("Missing Accessibility permission.") }
+    // Escape-to-stop reads the keyboard; without this, switching away from Roblox still stops it.
+    if !(CGPreflightListenEventAccess() || CGRequestListenEventAccess()) {
+        print("Escape-to-stop needs Input Monitoring permission (System Settings → Privacy & Security).")
+    }
+    guard screenAllowed && accessibilityAllowed else {
+        print("Enable the missing permission in System Settings → Privacy & Security, then quit and reopen the terminal app.")
+        return
+    }
+    startAntiIdle()
+
+    let robloxID = "com.roblox.RobloxPlayer"
+    var cast: CGPoint?
+    var targetPID: pid_t = 0
+    var terminalInput = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
+    var frames: FrameStream?
+    let capture = SCStreamConfiguration()
+    capture.showsCursor = false
+    capture.pixelFormat = kCVPixelFormatType_32BGRA
+    capture.minimumFrameInterval = CMTime(value: 1, timescale: 60)
+    capture.queueDepth = 5
+    var held = false
+    var stage = "cast"
+    var since = Date()
+    var lastSeen = Date()
+    var sawCastMeter = false
+    var pressTime = 0.0
+    var fills: [(value: Double, time: Double)] = []
+    var castRetryUntil = Date()
+    var windowFrame = CGRect.zero
+    var lastShakeTime = 0.0
+    var shakeCandidate: (x: Double, y: Double, t: Double)?
+    var lastEnter = Date.distantPast
+    var lastNavToggle = Date.distantPast
+    var navToggles = 0
+    var pendingFish: Double?
+    var lastShakeCheck = Date()
+    var covers: [CGRect] = []
+    var castCount = 0
+    var debugShots = 3
+    var debugHold = 0
+    // Learned per session: time from letting go to the game freezing the meter (any rod, any machine).
+    var releaseLag = 0.05
+    var fillTimes: [Double] = []   // seconds from charge start to a good release, learned per session
+    var chargeStart = 0.0          // when the game started charging this cast (host time)
+    var untimedCast = false        // this cast was let go by clock or fallback, not on the meter
+    var castActivity = false       // a shake or reel happened since the last cast
+    var releaseFill = 0.0
+    var releaseRate = 0.0
+    var releaseHost = 0.0
+    var landing: [(time: Double, value: Double)] = []
+    var meterTracks: [(x: Int, y: Int, readings: [(value: Double, time: Double)])] = []
+    var meterSpot: (x: Int, y: Int)?
+    var meterFrame = 0.0
+    var debugReelSaved = 0.0
+    var reelCheckTime = 0.0
+    var reelFrames = 0
+    var reelStartFrames = 0
+    var reelStartCheck = 0.0
+    var lastFrameTime = 0.0
+    var reelHistory: [(t: Double, bar: Double, fish: Double)] = []
+    var dutyAccumulator = 0.0
+    var reelTrim = 0.0
+    var sentInputs: [(t: Double, held: Bool)] = [(0, false)]
+    var barLog: [(t: Double, bar: Double)] = []
+    var rodPhysics = BarPhysics()
+    var physicsFitTime = 0.0
+
+    while true {
+        if cast == nil {
+            print("Equip your rod and face water. Press Return here to start, or type q and press Return to quit.")
+            guard let command = readLine(), command.lowercased() != "q" else { return }
+            guard command.isEmpty else { continue }
+            guard let roblox = NSRunningApplication.runningApplications(withBundleIdentifier: robloxID).first,
+                  roblox.activate() else {
+                print("Could not focus Roblox. Open the game first.")
+                continue
+            }
+            for _ in 0..<40 where NSWorkspace.shared.frontmostApplication?.processIdentifier != roblox.processIdentifier {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == roblox.processIdentifier,
+                  let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]],
+                  let window = windows.first(where: {
+                      $0[kCGWindowOwnerPID as String] as? pid_t == roblox.processIdentifier &&
+                      $0[kCGWindowLayer as String] as? Int == 0
+                  }),
+                  let bounds = window[kCGWindowBounds as String] as? NSDictionary,
+                  let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary) else {
+                print("Could not find the active Roblox window.")
+                continue
+            }
+            do {
+                let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+                guard let id = window[kCGWindowNumber as String] as? CGWindowID, { robloxWindowID = id; return true }(),
+                      let game = content.windows.first(where: { $0.windowID == id }) else {
+                    print("Roblox window is unavailable for capture.")
+                    continue
+                }
+                capture.width = Int(frame.width)
+                capture.height = Int(frame.height)
+                let stream = try FrameStream(filter: SCContentFilter(desktopIndependentWindow: game), config: capture)
+                try await stream.start()
+                frames = stream
+            } catch {
+                print("Could not prepare Roblox capture: \(error.localizedDescription)")
+                continue
+            }
+            targetPID = roblox.processIdentifier
+            windowFrame = frame
+            // shortcut: covering windows are checked once at start; restart if you move windows over Roblox.
+            (cast, covers) = uncoveredPoint(in: frame, pid: roblox.processIdentifier)
+            stage = "cast"
+            since = Date()
+            castRetryUntil = Date() + 5
+            print("Fishing started with automatic cast timing. Press Escape (or switch away from Roblox) to stop.")
+        }
+
+        if let point = cast {
+            let closed = NSWorkspace.shared.frontmostApplication?.processIdentifier != targetPID
+            let escape = CGEventSource.keyState(.combinedSessionState, key: 53) // kVK_Escape
+            let typed = !closed && !escape && poll(&terminalInput, 1, 0) > 0
+            if closed || escape || typed {
+                if held { mouse(false, at: point, pid: targetPID) }
+                held = false
+                cast = nil
+                frames?.stop()
+                frames = nil
+                print("Fishing stopped (\(escape ? "Escape" : closed ? "Roblox lost focus to \(NSWorkspace.shared.frontmostApplication?.localizedName ?? "?")" : "Terminal input")).")
+                if typed {
+                    guard let command = readLine(), command.lowercased() != "q" else { return }
+                }
+                continue
+            }
+        }
+
+        if let point = cast, let reader = frames {
+            let now = Date()
+            switch stage {
+            case "cast":
+                // Look before casting: a reel can already be running (macro restarted mid-catch).
+                guard let frame = try? reader.latest() else {
+                    if now.timeIntervalSince(since) >= 3 {
+                        reader.stop()
+                        frames = nil
+                        cast = nil
+                        print("No frames received from Roblox. Check Screen Recording permission and press Return to retry.")
+                    }
+                    break
+                }
+                if sample(frame.image) != nil {
+                    print("Reel already in progress; steering it.")
+                    stage = "reel"
+                    lastSeen = now
+                    break
+                }
+                sawCastMeter = false
+                fills = []
+                reelFrames = 0
+                untimedCast = false
+                meterTracks = []
+                meterSpot = nil
+                debugHold = 0
+                mouse(true, at: point, pid: targetPID)
+                held = true
+                pressTime = CACurrentMediaTime()
+                chargeStart = pressTime // a fresh press starts the charge
+                since = now
+                stage = "casting"
+            case "casting":
+                // A shake button means the line is already out (the cast went through without a readable meter):
+                // stop waiting for a meter and go click it. Checked every 0.25 s; the detector is too slow per frame.
+                if now.timeIntervalSince(lastShakeCheck) >= 0.25, let frame = try? reader.latest(), shakeButton(frame.image) != nil {
+                    lastShakeCheck = now
+                    print("Shake showing; the line is out.")
+                    if held { mouse(false, at: point, pid: targetPID) }
+                    held = false
+                    since = Date()
+                    stage = "bite"
+                    reelStartFrames = 0
+                    navToggles = 0
+                    castCount += 1
+                    break
+                } else if now.timeIntervalSince(lastShakeCheck) >= 0.25 {
+                    lastShakeCheck = now
+                }
+                // A brief reel misread can land here mid-reel: go back to steering if the reel is really still up.
+                // Needs 6 frames in a row: the reel flickers as it closes, and each bounce would restart the cast.
+                if let frame = try? reader.latest(), frame.time > reelCheckTime {
+                    reelCheckTime = frame.time
+                    reelFrames = sample(frame.image) != nil ? reelFrames + 1 : 0
+                    if reelFrames >= 6 { // a fading reel shows for a few frames after the catch; don't bounce back into it
+                        stage = "reel"
+                        lastSeen = now
+                        break
+                    }
+                }
+                var ready = false
+                if debugDir != nil, let frame = try? reader.latest(), frame.time - pressTime >= 0.1 * Double(debugHold) {
+                    saveDebug(frame.image, "cast\(castCount + 1)_hold\(debugHold)")
+                    debugHold += 1
+                }
+                // Only frames captured after the press, each read once, so the fill rate is real. Follow every
+                // meter-like candidate by position and lock onto the one that climbs (the real meter rises steadily;
+                // celebration graphics sit still or jump around).
+                if let frame = try? reader.latest(), frame.time >= pressTime, frame.time > meterFrame {
+                    meterFrame = frame.time
+                    for c in castFills(frame.image) {
+                        if let i = meterTracks.firstIndex(where: { abs($0.x - c.x) <= 12 && abs($0.y - c.y) <= 120 }) {
+                            meterTracks[i].readings.append((c.fill, frame.time)) // same column; the detected top can wander
+                        } else {
+                            meterTracks.append((c.x, c.y, [(c.fill, frame.time)]))
+                        }
+                    }
+                    meterSpot = meterTracks.filter { meterClimbs($0.readings) }.max { $0.readings.count < $1.readings.count }
+                        .map { ($0.x, $0.y) }
+                }
+                if let spot = meterSpot, let track = meterTracks.first(where: { $0.x == spot.x && $0.y == spot.y }),
+                   let fill = track.readings.last?.value, track.readings.last?.time == meterFrame, fills.last?.time != meterFrame {
+                    fills = track.readings
+                    sawCastMeter = true
+                    if debugDir != nil { print(String(format: "  fill %.3f  t+%.3f", fill, meterFrame - pressTime)) }
+                    // The meter falls back after peaking; once it's dropping, the best moment has passed.
+                    // Only trust a drop near the top that lasts two readings: catch effects cause one-frame misreads.
+                    let peak = fills.map(\.value).max() ?? fill
+                    // Falling = 3 readings in a row, each lower, a real drop, all well below the peak (see-through
+                    // meters jitter). The peak must have been climbed into: a lone high first reading is a leftover
+                    // frozen meter from the previous cast, not this one.
+                    let last3 = fills.suffix(3).map(\.value)
+                    let peakAt = fills.firstIndex { $0.value == peak } ?? 0
+                    let climbed = peakAt >= 2 && fills[peakAt - 2].value < fills[peakAt - 1].value && fills[peakAt - 1].value < peak
+                    let falling = climbed && peak >= 0.7 && last3.count == 3 && last3[0] > last3[1] && last3[1] > last3[2]
+                        && last3[0] - last3[2] >= 0.04 && last3.allSatisfy { $0 < peak - 0.08 }
+                    // Smooth meters (Artisan: ~+3%/frame, top held only ~0.07 s) need releasing just before the top so the
+                    // release lands on it; stepped meters (Plastic: +9% every ~0.09 s) are released on the top step.
+                    let recent = fills.suffix(4).map(\.value)
+                    let smooth = recent.count == 4 && zip(recent, recent.dropFirst()).allSatisfy { $0 < $1 }
+                    let rate = smooth ? slope(fills.suffix(4).map { ($0.time, $0.value) }) : 0
+                    ready = fill + rate * releaseLag >= castTarget + 0.015 || (!smooth && fill >= castTarget) || falling
+                }
+                let waited = Date().timeIntervalSince(since)
+                // The meter fills in about the same time every cast with a given rod, so once a few visible casts
+                // have taught that time, a hidden meter (a bright caught fish shown right over it) is timed by clock.
+                let sortedFills = fillTimes.sorted()
+                let learned = sortedFills.count >= 2 ? sortedFills[sortedFills.count / 2] : nil
+                if !sawCastMeter, let learned, CACurrentMediaTime() - chargeStart >= learned {
+                    print(String(format: "Released on learned timing (%.2f s; meter hidden).", learned))
+                    untimedCast = true
+                } else if !sawCastMeter && learned == nil && waited >= 0.6 && Date() < castRetryUntil {
+                    // Click likely landed during the catch animation; let go and try again shortly.
+                    mouse(false, at: point, pid: targetPID)
+                    held = false
+                    stage = "settle"
+                    since = Date()
+                    break
+                }
+                // Slow rods can take over a second to fill, so once the meter is seen only give up if it vanishes.
+                let meterLost = sawCastMeter && CACurrentMediaTime() - (fills.last?.time ?? 0) > 0.4
+                guard untimedCast || ready || meterLost || waited >= (sawCastMeter ? 4 : (learned == nil ? 0.8 : 2.5)) else { break }
+                if untimedCast {
+                    // already reported above
+                } else if ready, let last = fills.last {
+                    print("Released at \(Int(last.value * 100))%.")
+                    // Learn the fill time from casts whose meter was seen from near empty (charge began at our press).
+                    if let first = fills.first, first.value < 0.4 {
+                        fillTimes.append(CACurrentMediaTime() - pressTime)
+                        if fillTimes.count > 9 { fillTimes.removeFirst() }
+                    }
+                } else {
+                    untimedCast = true
+                    print("Released on fallback.")
+                    if !sawCastMeter {
+                        print("No cast meter appeared. If the rod did not cast, equip it in Roblox and restart fishing.")
+                    }
+                }
+                mouse(false, at: point, pid: targetPID)
+                held = false
+                releaseHost = CACurrentMediaTime()
+                releaseFill = fills.last?.value ?? 0
+                releaseRate = fills.count >= 4 ? slope(fills.suffix(4).map { ($0.time, $0.value) }) : 0
+                landing = []
+                since = Date()
+                stage = "bite"
+                reelStartFrames = 0
+                navToggles = 0
+                castCount += 1
+                castActivity = false
+                debugShots = debugDir == nil ? 3 : 0
+            case "bite", "reel":
+                // After letting go the meter freezes where the game registered the release. Reading that tells us
+                // the real input lag; learn it from casts that missed the top (a hit on the top hides the exact lag).
+                if releaseHost > 0, let frame = try? reader.latest(), frame.time > (landing.last?.time ?? 0) {
+                    if CACurrentMediaTime() - releaseHost > 0.5 {
+                        releaseHost = 0
+                    } else if let spot = meterSpot,
+                              let value = castFills(frame.image).first(where: { abs($0.x - spot.x) <= 12 && abs($0.y - spot.y) <= 120 })?.fill {
+                        landing.append((frame.time, value))
+                        let last3 = landing.suffix(3)
+                        if last3.count == 3, last3.allSatisfy({ abs($0.value - value) < 0.006 }), let first = last3.first {
+                            // Real delay = how far the meter kept moving after we let go, over its speed. (Timing the
+                            // freeze overstates it: the freeze is only seen a few frames later.)
+                            let rising = releaseRate > 0.3 && value >= releaseFill - 0.02
+                            let lag = rising ? max(0, (value - releaseFill) / releaseRate) : first.time - releaseHost
+                            print(String(format: "Landed at %d%% (released at %d%%, delay %.0f ms).", Int(value * 100), Int(releaseFill * 100), lag * 1000))
+                            if value < castTarget, rising { releaseLag = min(0.2, 0.6 * releaseLag + 0.4 * lag) }
+                            // Landed below where we let go: the meter had already peaked and was falling, so we
+                            // let go too late. Lead a little more next time.
+                            if value < castTarget, value < releaseFill - 0.02 { releaseLag = min(0.2, releaseLag + 0.03) }
+                            releaseHost = 0
+                        }
+                    }
+                }
+                if debugShots < 3, now.timeIntervalSince(since) >= 0.35 * Double(debugShots),
+                   let frame = try? reader.latest() {
+                    saveDebug(frame.image, "cast\(castCount)_\(debugShots)")
+                    debugShots += 1
+                }
+                do {
+                    // A reel must show on 3 frames in a row before it counts as started: a white flash or scenery can
+                    // pass for one for a frame, and a false start ends in "holding into the next cast" mid-bite.
+                    let latest = try reader.latest()
+                    let seen = latest.flatMap { sample($0.image) }
+                    if stage == "bite", let frame = latest, frame.time > reelStartCheck {
+                        reelStartCheck = frame.time
+                        reelStartFrames = seen == nil ? 0 : reelStartFrames + 1
+                    }
+                    if let frame = latest, let reading = seen, stage == "reel" || reelStartFrames >= 3 {
+                        if frame.time > lastFrameTime { // decide once per captured frame
+                            let dt = min(0.05, frame.time - lastFrameTime)
+                            lastFrameTime = frame.time
+                            if stage != "reel" { reelHistory = []; dutyAccumulator = 0; reelTrim = 0; sentInputs = [(frame.time, held)]; barLog = [] }
+                            // Positions as fractions of the track so the gains hold at any window size.
+                            let width = Double(frame.image.width) * 0.408
+                            let (bar, fish) = (reading.bar / width, reading.fish / width)
+                            // A fish can't cross a fifth of the track in one frame: treat such a jump as a misread
+                            // until a second frame confirms it.
+                            if let last = reelHistory.last, abs(fish - last.fish) > 0.2, frame.time - last.t < 0.15 {
+                                if let pending = pendingFish, abs(pending - fish) < 0.03 {
+                                    pendingFish = nil
+                                } else {
+                                    pendingFish = fish
+                                    break
+                                }
+                            } else {
+                                pendingFish = nil
+                            }
+                            // Keep stationary samples so a stopped fish no longer extrapolates its old speed.
+                            reelHistory.append((frame.time, bar, fish))
+                            reelHistory.removeAll { frame.time - $0.t > 0.1 }
+                            let hostNow = CACurrentMediaTime()
+                            // Learn this rod's physics from the last 3 s, refreshed twice a second; the rod is kept
+                            // between reels so later reels start from what was learned.
+                            if barLog.last?.bar != bar { barLog.append((frame.time, bar)) }
+                            barLog.removeAll { frame.time - $0.t > 3 }
+                            if hostNow - physicsFitTime > 0.5, let fitted = fitBarPhysics(barLog, sent: sentInputs) {
+                                physicsFitTime = hostNow
+                                rodPhysics = BarPhysics(push: 0.7 * rodPhysics.push + 0.3 * fitted.push,
+                                                        pull: 0.7 * rodPhysics.pull + 0.3 * fitted.pull,
+                                                        drag: 0.7 * rodPhysics.drag + 0.3 * fitted.drag)
+                                if debugDir != nil { print(String(format: "  rod physics push %.2f pull %.2f drag %.2f", rodPhysics.push, rodPhysics.pull, rodPhysics.drag)) }
+                            }
+                            let (error, barSpeed) = predictReel(history: reelHistory, sent: sentInputs, now: hostNow, physics: rodPhysics)
+                            let duty = reelDuty(error: error, barSpeed: barSpeed, trim: reelTrim, barWidth: reading.barWidth / width)
+                            // Learn the trim only while not maxed out, so it can't wind up during a long chase.
+                            if duty > 0 && duty < 1 { reelTrim = min(0.4, max(-0.4, reelTrim + 4 * error * dt)) }
+                            dutyAccumulator += duty
+                            let shouldHold = dutyAccumulator >= 0.5
+                            if shouldHold { dutyAccumulator -= 1 }
+                            if debugDir != nil {
+                                print(String(format: "  reel err %6.1f  vel %7.1f  hold %d  t %.3f  fish %.1f  bar %.1f",
+                                             reading.fish - reading.bar, barSpeed * width, shouldHold ? 1 : 0, frame.time, reading.fish, reading.bar))
+                                if frame.time - debugReelSaved >= 0.5 {
+                                    saveDebug(frame.image, String(format: "reel%d_%.2f", castCount, frame.time))
+                                    debugReelSaved = frame.time
+                                }
+                            }
+                            if shouldHold != held {
+                                mouse(shouldHold, at: point, pid: targetPID)
+                                sentInputs.append((hostNow, shouldHold))
+                                // Keep the last 3 s of inputs (for the physics fit) plus the one before (its state still applies).
+                                if let firstRecent = sentInputs.firstIndex(where: { hostNow - $0.t <= 3 }), firstRecent > 1 {
+                                    sentInputs.removeFirst(firstRecent - 1)
+                                }
+                            }
+                            held = shouldHold
+                        }
+                        if stage == "bite" { print("Reel bar detected."); castActivity = true }
+                        stage = "reel"
+                        lastSeen = now
+                    } else if stage == "reel" && now.timeIntervalSince(lastSeen) > 0.1 {
+                        // Reel UI gone (usually a catch). The button is often down at that instant and the game
+                        // starts charging a cast from it, so keep holding and time the release like a normal cast.
+                        // No meter within 0.6 s -> casting lets go and recasts; reel back -> casting returns here.
+                        if !held { mouse(true, at: point, pid: targetPID) }
+                        held = true
+                        print("Reel ended; holding into the next cast.")
+                        sawCastMeter = false
+                        fills = []
+                        reelFrames = 0
+                        untimedCast = false
+                        meterTracks = []
+                        meterSpot = nil
+                        debugHold = 0
+                        pressTime = CACurrentMediaTime()
+                        // The button was already down when the fish was caught, so the game started charging at the catch:
+                        // the last frame the reel was still on screen, ~0.1 s before we noticed it was gone.
+                        chargeStart = lastFrameTime > 0 ? min(pressTime, lastFrameTime) : pressTime
+                        since = now
+                        castRetryUntil = now + 5
+                        stage = "casting"
+                    } else if stage == "bite", let frame = try reader.latest(), frame.time > lastShakeTime,
+                              let button = shakeButton(frame.image) {
+                        // Click only a button seen in the same place on two frames: glare and scenery can pass for
+                        // one for a single frame.
+                        guard let prev = shakeCandidate, frame.time > prev.t, frame.time - prev.t <= 0.25,
+                              hypot(prev.x - button.x, prev.y - button.y) <= 12 else {
+                            shakeCandidate = (button.x, button.y, frame.time)
+                            break
+                        }
+                        shakeCandidate = nil
+                        // Prefer Roblox UI navigation: Enter presses the selected shake, so background and covering
+                        // windows don't matter. Enter is only sent while the shake shows the selection ring, so it
+                        // can never press another button (like the menu). If navigation won't select it, click.
+                        if shakeSelected(frame.image, at: button) {
+                            if now.timeIntervalSince(lastEnter) >= 0.12 {
+                                pressKey(36, pid: targetPID) // Return
+                                lastEnter = now
+                                print("Shake pressed with Enter at \(Int(button.x)), \(Int(button.y)).")
+                                castActivity = true
+                                lastShakeTime = CACurrentMediaTime()
+                            }
+                            break
+                        }
+                        if navToggles < 2 && now.timeIntervalSince(lastNavToggle) > 0.35 {
+                            pressKey(42, pid: targetPID) // \ toggles UI navigation; a second try covers it having been on
+                            navToggles += 1
+                            lastNavToggle = now
+                            break
+                        }
+                        let scale = windowFrame.width / Double(frame.image.width)
+                        let target = CGPoint(x: windowFrame.minX + button.x * scale, y: windowFrame.minY + button.y * scale)
+                        // Under another window (e.g. a floating chat window), a normal click would hit that window and
+                        // steal focus, so send it straight to Roblox instead.
+                        let covered = covers.contains(where: { $0.contains(target) })
+                        print("Shake clicked at \(Int(button.x)), \(Int(button.y))\(covered ? " (direct, under another window)" : "").")
+                        castActivity = true
+                        saveDebug(frame.image, "shake\(castCount)_\(Int(button.x))_\(Int(button.y))")
+                        await click(at: target, pid: targetPID, direct: covered)
+                        // Ignore frames captured before this click so a fading button isn't clicked twice.
+                        lastShakeTime = CACurrentMediaTime()
+                    } else if stage == "bite" && untimedCast && !castActivity && now.timeIntervalSince(since) > 3.5 {
+                        // An untimed cast may not have thrown at all (often the case right after a catch): shakes
+                        // follow a real throw within ~2 s, so nothing (no shake, no reel) after 3.5 s means cast again.
+                        print("Nothing after that cast; casting again.")
+                        stage = "cast"
+                    } else if stage == "bite" && now.timeIntervalSince(since) > 90 {
+                        cast = nil
+                        frames?.stop()
+                        frames = nil
+                        print("No bite detected. Press Return in Terminal to retry.")
+                    }
+                } catch {
+                    if held { mouse(false, at: point, pid: targetPID) }
+                    held = false
+                    cast = nil
+                    frames?.stop()
+                    frames = nil
+                    print("Screen capture failed: \(error.localizedDescription)")
+                }
+            case "settle" where now.timeIntervalSince(since) >= 0.4:
+                // Recast as soon as the reel UI is gone; casting retries if the click is swallowed.
+                if let frame = try? reader.latest(), sample(frame.image) != nil {
+                    // The minigame is still on: go back to steering instead of casting into it.
+                    stage = "reel"
+                    lastSeen = now
+                } else {
+                    stage = "cast"
+                }
+            default:
+                break
+            }
+        }
+        try? await Task.sleep(for: .milliseconds(10))
+    }
+}
+
+await run()
