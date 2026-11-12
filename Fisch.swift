@@ -484,10 +484,13 @@ extension Array where Element == Int {
 // The error and speed fed in are *predicted* for when this input lands (see predictReel), so the gains can be
 // stiff. Tuned in a simulator replaying recorded fish paths: on a bar of +-60 px the fish stays inside 82% of
 // the time vs 73% with plain look-ahead (+-103 px: 96% vs 94%).
-func reelDuty(error: Double, barSpeed: Double, trim: Double, barWidth: Double = 0.2, hover: Double = 0.505) -> Double {
+func reelDuty(error: Double, barSpeed: Double, trim: Double, barWidth: Double = 0.2, hover: Double = 0.505, fishSpeed: Double = 0) -> Double {
     // A narrow bar needs tighter centering and more braking to avoid oscillating across the fish.
     let gain = min(1.6, max(1, 0.2 / max(barWidth, 0.01)))
-    return min(1, max(0, hover + gain * (16 * error - 4 * sqrt(gain) * barSpeed) + trim))
+    // Follow a fish moving away. Keep full braking when it stops or turns toward the bar.
+    let chaseSpeed = error * fishSpeed > 0 ? min(0.45, max(-0.45, fishSpeed)) : 0
+    let relativeSpeed = barSpeed - chaseSpeed
+    return min(1, max(0, hover + gain * (16 * error - 4 * sqrt(gain) * relativeSpeed) + trim))
 }
 
 // Where bar and fish will be when an input sent now reaches the game (~0.14 s), in track widths.
@@ -525,9 +528,9 @@ func wallBrake(bar: Double, speed: Double, width: Double, physics: BarPhysics) -
 }
 
 func predictReel(history: [(t: Double, bar: Double, fish: Double)], sent: [(t: Double, held: Bool)], now: Double,
-                 physics: BarPhysics = BarPhysics(), barWidth: Double = 0) -> (error: Double, barSpeed: Double, brake: Double?) {
+                 physics: BarPhysics = BarPhysics(), barWidth: Double = 0) -> (error: Double, barSpeed: Double, brake: Double?, fishSpeed: Double) {
     let lag = 0.14
-    guard let last = history.last else { return (0, 0, nil) }
+    guard let last = history.last else { return (0, 0, nil, 0) }
     var (bar, fish, barSpeed, fishSpeed) = (last.bar, last.fish, 0.0, 0.0)
     if history.count >= 3 {
         barSpeed = slope(history.map { ($0.t, $0.bar) })
@@ -547,7 +550,7 @@ func predictReel(history: [(t: Double, bar: Double, fish: Double)], sent: [(t: D
     let brake = wallBrake(bar: bar, speed: barSpeed, width: barWidth, physics: physics) ?? immediateBrake
     let edge = barWidth / 2
     let target = min(1 - edge, max(edge, fish + fishSpeed * lag))
-    return (target - bar, barSpeed, brake)
+    return (target - bar, barSpeed, brake, fishSpeed)
 }
 
 // Rods differ a lot (Plastic ~+1.32/-1.35, Artisan ~+1.03/-1.50, Random Rod ~+0.83/-0.80 with drag ~3/s),
@@ -1251,6 +1254,10 @@ func run() async {
         precondition(error(px(track, 40) + px([241, 241, 241], 20) + px(blue, 12) + px(track, 28)) == nil) // marker too wide
         precondition(abs(reelDuty(error: 0, barSpeed: 0, trim: 0) - 0.505) < 1e-9) // hover in place
         precondition(reelDuty(error: 0.2, barSpeed: 0, trim: 0) == 1 && reelDuty(error: -0.2, barSpeed: 0, trim: 0) == 0)
+        precondition(reelDuty(error: 0.05, barSpeed: 0.5, trim: 0, fishSpeed: 0.4) > 0.8)
+        precondition(reelDuty(error: -0.05, barSpeed: -0.5, trim: 0, fishSpeed: -0.4) < 0.2)
+        precondition(reelDuty(error: 0.05, barSpeed: 0.5, trim: 0, fishSpeed: -0.4) ==
+                     reelDuty(error: 0.05, barSpeed: 0.5, trim: 0))
         precondition(reelDuty(error: 0.05, barSpeed: 0.5, trim: 0) < 0.505) // closing in fast: brake early
         precondition(abs(reelDuty(error: 0, barSpeed: 0, trim: 0.09) - 0.595) < 1e-9) // weak-push rod hovers higher
         precondition(reelReading(rows)?.barWidth == 20)
@@ -1967,9 +1974,9 @@ func run() async {
                                                         drag: 0.85 * rodPhysics.drag + 0.15 * fitted.drag)
                                 if debugDir != nil { print(String(format: "  rod physics push %.2f pull %.2f drag %.2f", rodPhysics.push, rodPhysics.pull, rodPhysics.drag)) }
                             }
-                            let (error, barSpeed, brake) = predictReel(history: reelHistory, sent: physicalInputs, now: hostNow, physics: rodPhysics, barWidth: reelWidth ?? 0)
+                            let (error, barSpeed, brake, fishSpeed) = predictReel(history: reelHistory, sent: physicalInputs, now: hostNow, physics: rodPhysics, barWidth: reelWidth ?? 0)
                             let duty = brake ?? reelDuty(error: error, barSpeed: barSpeed, trim: reelTrim,
-                                                        barWidth: reelWidth ?? reading.barWidth, hover: rodPhysics.hover)
+                                                        barWidth: reelWidth ?? reading.barWidth, hover: rodPhysics.hover, fishSpeed: fishSpeed)
                             // Learn the trim only while not maxed out, so it can't wind up during a long chase.
                             let edge = (reelWidth ?? reading.barWidth) / 2
                             if duty > 0 && duty < 1 && bar > edge + 0.02 && bar < 1 - edge - 0.02 { reelTrim = min(0.4, max(-0.4, reelTrim + 4 * error * dt)) }
@@ -2018,9 +2025,9 @@ func run() async {
                         if let last = reelHistory.last, time - last.t <= 0.10 {
                             if latest?.time == reelObservationTime, reelObservationTime > lastFrameTime {
                                 lastFrameTime = reelObservationTime
-                                let (error, speed, brake) = predictReel(history: reelHistory, sent: physicalInputs, now: time, physics: rodPhysics, barWidth: reelWidth ?? 0)
+                                let (error, speed, brake, fishSpeed) = predictReel(history: reelHistory, sent: physicalInputs, now: time, physics: rodPhysics, barWidth: reelWidth ?? 0)
                                 dutyAccumulator += brake ?? reelDuty(error: error, barSpeed: speed, trim: reelTrim,
-                                                                     barWidth: reelWidth ?? 0.2, hover: rodPhysics.hover)
+                                                                     barWidth: reelWidth ?? 0.2, hover: rodPhysics.hover, fishSpeed: fishSpeed)
                                 shouldHold = dutyAccumulator >= 0.5
                                 if shouldHold { dutyAccumulator -= 1 }
                             }
