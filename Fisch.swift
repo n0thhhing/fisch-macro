@@ -290,6 +290,182 @@ func readReelStrip(_ strip: CGImage, tall: ((Double) -> Bool)? = nil) -> ReelRea
     return reelReading(rows, width: strip.width, tall: tall)
 }
 
+// Reel coordinates are normalized to the detected track. Presence is independent of the
+// moving pieces so an occluded fish cannot turn into a cast.
+enum ReelObservation {
+    case absent, uncertain, visible
+    case reading(ReelReading)
+
+    var trackVisible: Bool {
+        switch self {
+        case .reading, .visible: return true
+        case .uncertain, .absent: return false
+        }
+    }
+
+    var reading: ReelReading? {
+        if case let .reading(value) = self { return value }
+        return nil
+    }
+}
+
+func observeReel(_ image: CGImage, expectedBar: Double? = nil, expectedWidth: Double? = nil,
+                 expectedFish: Double? = nil, motionTolerance: Double = 0.07) -> ReelObservation {
+    let region = reelRegion(image.width, image.height)
+    guard let crop = image.cropping(to: region) else { return .uncertain }
+    let (w, h) = (crop.width, crop.height)
+    let scale = Double(image.height) / 984
+    func dy(_ n: Double) -> Int { max(1, Int((n * scale).rounded())) }
+    let bytesPerRow = w * 4
+    var pixels = [UInt8](repeating: 0, count: bytesPerRow * h)
+    let drawn = pixels.withUnsafeMutableBytes { bytes -> Bool in
+        guard let ctx = CGContext(data: bytes.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: bytesPerRow,
+                                  space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return false }
+        ctx.draw(crop, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return true
+    }
+    guard drawn, w > 50, h > dy(55) else { return .uncertain }
+    func brightness(_ x: Int, _ y: Int) -> Int {
+        let i = y * bytesPerRow + x * 4
+        return Int(max(pixels[i], pixels[i + 1], pixels[i + 2]))
+    }
+    let mid = Int(Double(h) * 0.69)
+    let rail = dy(14), margin = dy(23)
+    let nominalInset = Int(Double(w) * 0.06)
+    let step = max(2, w / 100)
+    let columns = Array(stride(from: nominalInset, to: w - nominalInset, by: step))
+    var best: (y: Int, votes: Int, runs: Int)?
+    for y in Swift.stride(from: max(margin, mid - dy(12)), through: min(h - margin - 1, mid + dy(12)), by: dy(2)) {
+        let supported = columns.map { x -> Bool in
+            let middle = brightness(x, y)
+            let outside = min(brightness(x, y - margin), brightness(x, y + margin))
+            let top = brightness(x, y - rail), bottom = brightness(x, y + rail)
+            let darkRail = max(top, middle, bottom) + 16 < outside && middle < 100
+            let brightBar = min(top, middle, bottom) > outside + 30 && min(top, middle, bottom) >= 72
+                && max(top, middle, bottom) - min(top, middle, bottom) < 30
+            return darkRail || brightBar
+        }
+        let votes = supported.filter { $0 }.count
+        let runs = zip(supported, supported.dropFirst()).filter { !$0 && $1 }.count
+        if votes - runs * 2 > (best.map { $0.votes - $0.runs * 2 } ?? 0) { best = (y, votes, runs) }
+    }
+    guard let track = best, track.votes * 100 >= columns.count * 45 else {
+        return (best?.votes ?? 0) * 100 >= columns.count * 30 ? .uncertain : .absent
+    }
+    let y = track.y
+    let rows = [-12.0, -6, 0, 6, 12].map { $0 < 0 ? y - dy(-$0) : ($0 > 0 ? y + dy($0) : y) }
+    let probe = dy(3)
+    // Look for the rail terminating near each expected cap. Use the normalized inset when
+    // the cap or the rail end blends into dark scenery.
+    func endpoint(_ prior: Int, inward: Int) -> Int {
+        let search = max(2, w / 65)
+        let options = ((prior - search)...(prior + search)).filter { $0 - probe >= 0 && $0 + probe < w }
+        func contrast(_ x: Int) -> Int {
+            rows.map { brightness(x - inward * probe, $0) - brightness(x + inward * probe, $0) }
+                .filter { $0 >= 16 }.reduce(0, +)
+        }
+        guard let edge = options.max(by: { contrast($0) < contrast($1) }), contrast(edge) >= 100 else { return prior }
+        return edge
+    }
+    let left = endpoint(nominalInset, inward: 1), right = endpoint(w - nominalInset - 1, inward: -1)
+    let width = Double(right - left)
+    func position(_ x: Int) -> Double { Double(x - left) / width }
+    let rowPixels = rows.map { Array(pixels[($0 * bytesPerRow)..<(($0 + 1) * bytesPerRow)]) }
+    let boxes = powerUpBoxes(rowPixels)
+    var starts = [left], ends = [right]
+    for x in (left + probe)..<(right - probe) where !boxes.contains(where: { $0.contains(x) }) {
+        let differences = rows.map { brightness(x + probe, $0) - brightness(x - probe, $0) }
+        if differences.filter({ $0 >= 24 }).count >= 3 {
+            if let last = starts.last, x - last <= probe * 2, last != left { starts[starts.count - 1] = (last + x + 1) / 2 }
+            else { starts.append(x) }
+        }
+        if differences.filter({ $0 <= -24 }).count >= 3 {
+            if let last = ends.last, x - last <= probe * 2, last != right { ends[ends.count - 1] = (last + x + 1) / 2 }
+            else { ends.append(x) }
+        }
+    }
+    var bars: [(bar: Double, width: Double, score: Double)] = []
+    for start in starts {
+        for end in ends where end - start >= dy(15) && Double(end - start) <= width * 0.94 {
+            func isBar(_ x: Int) -> Bool {
+                // Arrows cut through the middle rows, while the bar reaches the outer rows.
+                let inside = rows.map { brightness(x, $0) }.sorted()[3]
+                let outside = max(brightness(x, y - margin), brightness(x, y + margin))
+                return inside >= 65 && (inside > outside + 15 || inside >= 150)
+            }
+            let inset = min(probe * 2, (end - start) / 4)
+            guard isBar(start + inset), isBar(end - inset) else { continue }
+            let samples = (1...15).map { start + (end - start) * $0 / 16 }
+                .filter { x in !boxes.contains(where: { $0.contains(x) }) }
+            let solid = samples.filter(isBar).count
+            guard samples.count >= 7, solid * 4 >= samples.count * 3 else { continue }
+            let outer = dy(12)
+            let swallowedEdge = (start - outer > left && isBar(start - outer) ? 1 : 0) +
+                (end + outer < right && isBar(end + outer) ? 1 : 0)
+            let centre = (position(start) + position(end)) / 2
+            let span = Double(end - start) / width
+            let movement = expectedBar.map { abs(centre - $0) } ?? 0
+            let widthError = expectedWidth.map { abs(span - $0) } ?? 0
+            guard movement <= motionTolerance, widthError <= max(0.035, (expectedWidth ?? span) * 0.18) else { continue }
+            bars.append((centre, span, Double(solid) / Double(samples.count) * 9 - Double(swallowedEdge) * 3 + span * 2 - movement * 24 - widthError * 40))
+        }
+    }
+    guard let bar = bars.max(by: { $0.score < $1.score }),
+          !bars.contains(where: { abs($0.bar - bar.bar) > 0.045 && $0.score >= bar.score - 0.5 }) else { return .visible }
+
+    let strip = CGRect(x: region.minX, y: region.minY + CGFloat(y - dy(20)), width: region.width, height: CGFloat(rail * 2))
+    let icon = fishIcon(image, strip: strip).map { Int($0.rounded()) }.flatMap { x in
+        (left...right).contains(x) && !boxes.contains(where: { $0.contains(x) }) ? x : nil
+    }
+    var markers: [Int] = []
+    let markerProbe = dy(7)
+    for x in (left + markerProbe)..<(right - markerProbe) where !boxes.contains(where: { $0.contains(x) }) {
+        let support = rows.filter { row in
+            let i = row * bytesPerRow + x * 4
+            let (r, g, b) = (Int(pixels[i]), Int(pixels[i + 1]), Int(pixels[i + 2]))
+            let dark = max(r, g, b) < 14
+            let blue = b > 68 && b < 120 && b > r + 14 && g > r + 4
+            let l = brightness(x - markerProbe, row), right = brightness(x + markerProbe, row)
+            return (dark && min(l, right) > max(r, g, b) + 10) ||
+                (blue && min(abs(l - b), abs(right - b)) > 12)
+        }.count
+        if support >= 4 { markers.append(x) }
+    }
+    let groups = markers.splitIntoRuns()
+    let markerCentres = groups.filter { $0.count >= max(1, dy(2) - 1) && $0.count <= dy(11) }
+        .map { $0[$0.count / 2] }
+    let fish: Double
+    if let icon, let marker = markerCentres.min(by: { abs($0 - icon) < abs($1 - icon) }), abs(marker - icon) <= dy(11) {
+        fish = position(marker)
+    } else if let marker = markerCentres.min(by: {
+        abs(position($0) - (expectedFish ?? bar.bar)) < abs(position($1) - (expectedFish ?? bar.bar))
+    }), (icon == nil && markerCentres.count == 1) ||
+                expectedFish.map({ prior in
+                    let distance = abs(position(marker) - prior)
+                    return distance < 0.045 && (icon.map { abs(position($0) - prior) > distance + 0.025 } ?? true)
+                }) == true {
+        fish = position(marker)
+    } else if let icon, expectedFish.map({ abs(position(icon) - $0) < (markerCentres.isEmpty ? 0.12 : 0.04) })
+                ?? markerCentres.isEmpty {
+        fish = position(icon)
+    } else {
+        return .visible
+    }
+    return .reading((fish, bar.bar, bar.width))
+}
+
+extension Array where Element == Int {
+    fileprivate func splitIntoRuns() -> [[Int]] {
+        var runs: [[Int]] = []
+        for x in self {
+            if runs.last?.last == x - 1 { runs[runs.count - 1].append(x) }
+            else { runs.append([x]) }
+        }
+        return runs
+    }
+}
+
 // MARK: - Reel steering
 
 // Reel minigame, measured live: holding pushes the bar right at ~1.32 track-widths/s², releasing pulls it
@@ -310,6 +486,19 @@ func reelDuty(error: Double, barSpeed: Double, trim: Double, barWidth: Double = 
 // using average rod physics (hold +1.18, release -1.42 track-widths/s^2; rods differ, `trim` absorbs the rest).
 struct BarPhysics { var push = 1.18, pull = 1.42, drag = 1.0 } // track widths/s^2, and 1/s
 
+func advanceReelBar(_ bar: inout Double, speed: inout Double, from start: Double, to end: Double,
+                    sent: [(t: Double, held: Bool)], physics: BarPhysics) {
+    let lag = 0.14
+    var t = start
+    while t < end {
+        let dt = min(0.004, end - t)
+        let held = sent.last { $0.t <= t - lag }?.held ?? false
+        speed += ((held ? physics.push : -physics.pull) - physics.drag * speed) * dt
+        bar += speed * dt
+        t += dt
+    }
+}
+
 func predictReel(history: [(t: Double, bar: Double, fish: Double)], sent: [(t: Double, held: Bool)], now: Double,
                  physics: BarPhysics = BarPhysics()) -> (error: Double, barSpeed: Double) {
     let lag = 0.14
@@ -322,13 +511,7 @@ func predictReel(history: [(t: Double, bar: Double, fish: Double)], sent: [(t: D
         bar = history.map(\.bar).reduce(0, +) / Double(history.count) + barSpeed * (now - meanT)
         fish = history.map(\.fish).reduce(0, +) / Double(history.count) + fishSpeed * (now - meanT)
     }
-    var t = now
-    while t < now + lag {
-        let held = sent.last { $0.t <= t - lag }?.held ?? false
-        barSpeed += ((held ? physics.push : -physics.pull) - physics.drag * barSpeed) * 0.004
-        bar += barSpeed * 0.004
-        t += 0.004
-    }
+    advanceReelBar(&bar, speed: &barSpeed, from: now, to: now + lag, sent: sent, physics: physics)
     let target = min(1, max(0, fish + fishSpeed * lag))
     return (target - bar, barSpeed)
 }
@@ -1044,7 +1227,69 @@ func run() async {
         precondition(meterClimbs([(0.1, 0), (0.2, 1), (0.35, 2), (0.5, 3)]))      // real meter
         precondition(!meterClimbs([(0.1, 0), (0.1, 1), (0.1, 2), (0.11, 3)]))     // static XP bar
         precondition(!meterClimbs([(0.7, 0), (0.1, 1), (0.6, 2), (0.05, 3)]))     // flickering glow
+        func reelFixture(width: Int, height: Int, bar: Range<Int>?, fish: Int?, background: UInt8,
+                         railVisible: Bool = true) -> CGImage {
+            let region = reelRegion(width, height)
+            let scale = Double(height) / 984
+            let originX = Int(region.minX), originY = Int(region.minY)
+            let middle = Int(Double(region.height) * 0.69)
+            var rgba = Data(repeating: background, count: width * height * 4)
+            func paint(_ xs: Range<Int>, _ ys: Range<Int>, _ shade: UInt8) {
+                for y in ys {
+                    for x in xs {
+                        let i = ((originY + middle + Int(Double(y) * scale)) * width + originX + x) * 4
+                        rgba[i] = shade; rgba[i + 1] = shade; rgba[i + 2] = shade
+                    }
+                }
+            }
+            let inset = Int(region.width * 0.06)
+            if railVisible { paint(inset..<(Int(region.width) - inset), -15..<16, 28) }
+            if let bar { paint(bar, -18..<19, 219) }
+            if let fish { paint((fish - 2)..<(fish + 3), -16..<16, 2) }
+            return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
+                           space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                           bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                           provider: CGDataProvider(data: rgba as CFData)!, decode: nil, shouldInterpolate: false,
+                           intent: .defaultIntent)!
+        }
+        for background: UInt8 in [85, 165] {
+            let clean = reelFixture(width: 1710, height: 984, bar: 225..<535, fish: 388, background: background)
+            guard let reading = observeReel(clean).reading else { preconditionFailure("Clean reel geometry") }
+            precondition(abs(reading.fish - 0.493) < 0.025 && abs(reading.bar - 0.482) < 0.025)
+            let covered = reelFixture(width: 1710, height: 984, bar: 225..<535, fish: nil, background: background)
+            precondition(observeReel(covered).trackVisible && observeReel(covered).reading == nil)
+            let gone = reelFixture(width: 1710, height: 984, bar: nil, fish: nil, background: background, railVisible: false)
+            guard case .absent = observeReel(gone) else { preconditionFailure("Missing reel geometry") }
+        }
+        let resized = reelFixture(width: 1280, height: 720, bar: 165..<191, fish: 176, background: 130)
+        precondition(observeReel(resized).reading.map { $0.barWidth < 0.07 } == true)
         print("Steering checks passed.")
+        return
+    }
+    if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--compare-clip" {
+        guard let clip = ClipReader(path: CommandLine.arguments[2]) else { exit(1) }
+        let every = CommandLine.arguments.count >= 4 ? max(1, Int(CommandLine.arguments[3]) ?? 1) : 1
+        print("frame,time,stage,age_ms,legacy,new,legacy_ms,new_ms")
+        for i in stride(from: 0, to: clip.frames.count, by: every) {
+            guard let image = clip.image(i) else { continue }
+            let frame = clip.frames[i]
+            let start = CACurrentMediaTime()
+            let legacy = sample(image)
+            let middle = CACurrentMediaTime()
+            let observation = observeReel(image)
+            let end = CACurrentMediaTime()
+            let status: String
+            switch observation {
+            case .absent: status = "absent"
+            case .uncertain: status = "uncertain"
+            case .visible: status = "visible"
+            case let .reading(value): status = String(format: "%.3f/%.3f/%.3f", value.bar, value.fish, value.barWidth)
+            }
+            let oldWidth = Double(image.width) * 0.408
+            let old = legacy.map { String(format: "%.3f/%.3f/%.3f", $0.bar / oldWidth, $0.fish / oldWidth, $0.barWidth / oldWidth) } ?? ""
+            print(String(format: "%d,%.3f,%@,%.2f,%@,%@,%.3f,%.3f", i, frame.time - clip.frames[0].time,
+                         frame.stage, frame.age * 1000, old, status, (middle - start) * 1000, (end - middle) * 1000))
+        }
         return
     }
     // --clip-export <clip> <folder> [every]: write the recorded crops as PNGs for inspection.
@@ -1149,6 +1394,12 @@ func run() async {
     var stage = "cast"
     var since = Date()
     var lastSeen = Date()
+    var reelObservationTime = -Double.infinity
+    var missingTrackFrames = 0
+    var firstMissingTrack = 0.0
+    var reelWidth: Double?
+    var pendingBar: (position: Double, width: Double)?
+    var reelDimensions: (Int, Int)?
     var sawCastMeter = false
     var pressTime = 0.0
     var fills: [(value: Double, time: Double)] = []
@@ -1177,6 +1428,7 @@ func run() async {
     var releaseRate = 0.0
     var releaseHost = 0.0
     var landing: [(time: Double, value: Double)] = []
+    var landingFrame = 0.0
     var meterTracks: [(meter: CastMeter, readings: [(value: Double, time: Double)])] = []
     var meterLock: Int?
     var pendingFillTime: Double?
@@ -1185,7 +1437,6 @@ func run() async {
     var reelCheckTime = 0.0
     var reelFrames = 0
     var reelStartFrames = 0
-    var reelStartCheck = 0.0
     var lastFrameTime = 0.0
     var reelHistory: [(t: Double, bar: Double, fish: Double)] = []
     var dutyAccumulator = 0.0
@@ -1261,6 +1512,12 @@ func run() async {
             // shortcut: covering windows are checked once at start; restart if you move windows over Roblox.
             (cast, covers) = uncoveredPoint(in: frame, pid: roblox.processIdentifier)
             stage = "cast"
+            reelHistory = []
+            barLog = []
+            reelWidth = nil
+            reelStartFrames = 0
+            missingTrackFrames = 0
+            pendingFish = nil
             since = wallNow()
             castRetryUntil = wallNow() + 5
             if clipWriter == nil, let folder = ProcessInfo.processInfo.environment["FISCH_RECORD"] {
@@ -1318,12 +1575,15 @@ func run() async {
                     }
                     break
                 }
-                if sample(frame.image) != nil {
+                guard hostTime() - frame.time < 0.2 else { break }
+                let observation = observeReel(frame.image)
+                if observation.trackVisible {
                     print("Reel already in progress; steering it.")
                     stage = "reel"
                     lastSeen = now
                     break
                 }
+                if case .uncertain = observation, now.timeIntervalSince(since) < 0.3 { break }
                 sawCastMeter = false
                 fills = []
                 reelFrames = 0
@@ -1360,7 +1620,7 @@ func run() async {
                 // Needs 6 frames in a row: the reel flickers as it closes, and each bounce would restart the cast.
                 if let frame = try? reader.latest(), frame.time > reelCheckTime {
                     reelCheckTime = frame.time
-                    reelFrames = sample(frame.image) != nil ? reelFrames + 1 : 0
+                    reelFrames = hostTime() - frame.time < 0.2 && observeReel(frame.image).reading != nil ? reelFrames + 1 : 0
                     if reelFrames >= 6 { // a fading reel shows for a few frames after the catch; don't bounce back into it
                         stage = "reel"
                         lastSeen = now
@@ -1463,6 +1723,7 @@ func run() async {
                 releaseFill = fills.last?.value ?? 0
                 releaseRate = fills.count >= 4 ? slope(fills.suffix(4).map { ($0.time, $0.value) }) : 0
                 landing = []
+                landingFrame = 0
                 since = wallNow()
                 stage = "bite"
                 reelStartFrames = 0
@@ -1474,7 +1735,8 @@ func run() async {
             case "bite", "reel":
                 // After letting go the meter freezes where the game registered the release. Reading that tells us
                 // the real input lag; learn it from casts that missed the top (a hit on the top hides the exact lag).
-                if releaseHost > 0, let frame = try? reader.latest(), frame.time > (landing.last?.time ?? 0) {
+                if releaseHost > 0, let frame = try? reader.latest(), frame.time > landingFrame {
+                    landingFrame = frame.time
                     if hostTime() - releaseHost > 0.5 {
                         releaseHost = 0
                     } else if frame.time >= releaseHost, let lock = meterLock,
@@ -1512,31 +1774,86 @@ func run() async {
                     // A reel must show on 3 frames in a row before it counts as started: a white flash or scenery can
                     // pass for one for a frame, and a false start ends in "holding into the next cast" mid-bite.
                     let latest = try reader.latest()
-                    let seen = latest.flatMap { sample($0.image) }
-                    if stage == "bite", let frame = latest, frame.time > reelStartCheck {
-                        reelStartCheck = frame.time
-                        reelStartFrames = seen == nil ? 0 : reelStartFrames + 1
+                    var seen: ReelReading?
+                    if let frame = latest, frame.time > reelObservationTime, hostTime() - frame.time < 0.2 {
+                        if frame.time - reelObservationTime > 0.15 {
+                            pendingBar = nil
+                            missingTrackFrames = 0
+                            reelStartFrames = 0
+                            pendingFish = nil
+                        }
+                        reelObservationTime = frame.time
+                        let dimensions = (frame.image.width, frame.image.height)
+                        if reelDimensions.map({ $0 != dimensions }) ?? true {
+                            reelDimensions = dimensions
+                            reelWidth = nil
+                            reelHistory = []
+                            barLog = []
+                            pendingFish = nil
+                            reelStartFrames = 0
+                            missingTrackFrames = 0
+                        }
+                        let last = reelHistory.last
+                        let age = last.map { frame.time - $0.t } ?? 0
+                        let expectedBar = last.map {
+                            var bar = $0.bar
+                            var speed = slope(reelHistory.map { ($0.t, $0.bar) })
+                            advanceReelBar(&bar, speed: &speed, from: $0.t, to: $0.t + min(0.12, age),
+                                           sent: sentInputs, physics: rodPhysics)
+                            return min(1, max(0, bar))
+                        }
+                        let observation = observeReel(frame.image,
+                                                      expectedBar: age < 0.18 ? expectedBar : nil,
+                                                      expectedWidth: age < 0.35 ? reelWidth : nil, expectedFish: age < 0.18 ? last?.fish : nil,
+                                                      motionTolerance: 0.04 + min(age, 0.18) * 1.8)
+                        seen = observation.reading
+                        if let reading = seen, let last, age >= 0.18,
+                           abs(reading.bar - last.bar) > 0.10 ||
+                               reelWidth.map({ abs(reading.barWidth - $0) > max(0.035, $0 * 0.18) }) == true {
+                            if let pending = pendingBar, abs(pending.position - reading.bar) < 0.035,
+                               abs(pending.width - reading.barWidth) < 0.035 {
+                                reelWidth = nil
+                                reelHistory = []
+                                barLog = []
+                                pendingBar = nil
+                            } else {
+                                pendingBar = (reading.bar, reading.barWidth)
+                                seen = nil
+                            }
+                        } else {
+                            pendingBar = nil
+                        }
+                        if seen == nil { pendingFish = nil }
+                        if case .absent = observation {
+                            if missingTrackFrames == 0 { firstMissingTrack = frame.time }
+                            missingTrackFrames += 1
+                        } else {
+                            missingTrackFrames = 0
+                        }
+                        if stage == "bite" { reelStartFrames = seen == nil ? 0 : reelStartFrames + 1 }
                     }
                     if let frame = latest, let reading = seen, stage == "reel" || reelStartFrames >= 3 {
-                        if frame.time > lastFrameTime { // decide once per captured frame
+                        if frame.time > lastFrameTime {
                             let dt = min(0.05, frame.time - lastFrameTime)
                             lastFrameTime = frame.time
-                            if stage != "reel" { reelHistory = []; dutyAccumulator = 0; reelTrim = 0; sentInputs = [(frame.time, held)]; barLog = [] }
-                            // Positions as fractions of the track so the gains hold at any window size.
-                            let width = Double(frame.image.width) * 0.408
-                            let (bar, fish) = (reading.bar / width, reading.fish / width)
-                            // A fish can't cross a fifth of the track in one frame: treat such a jump as a misread
-                            // until a second frame confirms it.
-                            if let last = reelHistory.last, abs(fish - last.fish) > 0.2, frame.time - last.t < 0.15 {
-                                if let pending = pendingFish, abs(pending - fish) < 0.03 {
-                                    pendingFish = nil
-                                } else {
-                                    pendingFish = fish
-                                    break
-                                }
-                            } else {
-                                pendingFish = nil
+                            if stage != "reel" {
+                                reelHistory = []; dutyAccumulator = 0; reelTrim = 0
+                                sentInputs = [(frame.time, held)]; barLog = []; reelWidth = nil; pendingFish = nil
                             }
+                            let width = Double(frame.image.width) * 0.408
+                            let (bar, fish) = (reading.bar, reading.fish)
+                            if let last = reelHistory.last, abs(fish - last.fish) > 0.2, frame.time - last.t < 0.15,
+                               pendingFish.map({ abs($0 - fish) < 0.03 }) != true {
+                                pendingFish = fish
+                                if held, hostTime() - last.t > 0.10 {
+                                    mouse(false, at: point, pid: targetPID)
+                                    held = false
+                                    sentInputs.append((hostTime(), false))
+                                }
+                                break
+                            }
+                            pendingFish = nil
+                            reelWidth = reelWidth.map { 0.9 * $0 + 0.1 * reading.barWidth } ?? reading.barWidth
                             // Keep stationary samples so a stopped fish no longer extrapolates its old speed.
                             reelHistory.append((frame.time, bar, fish))
                             reelHistory.removeAll { frame.time - $0.t > 0.1 }
@@ -1555,7 +1872,7 @@ func run() async {
                                 if debugDir != nil { print(String(format: "  rod physics push %.2f pull %.2f drag %.2f", rodPhysics.push, rodPhysics.pull, rodPhysics.drag)) }
                             }
                             let (error, barSpeed) = predictReel(history: reelHistory, sent: sentInputs, now: hostNow, physics: rodPhysics)
-                            let duty = reelDuty(error: error, barSpeed: barSpeed, trim: reelTrim, barWidth: reading.barWidth / width)
+                            let duty = reelDuty(error: error, barSpeed: barSpeed, trim: reelTrim, barWidth: reelWidth ?? reading.barWidth)
                             // Learn the trim only while not maxed out, so it can't wind up during a long chase.
                             if duty > 0 && duty < 1 { reelTrim = min(0.4, max(-0.4, reelTrim + 4 * error * dt)) }
                             dutyAccumulator += duty
@@ -1563,7 +1880,7 @@ func run() async {
                             if shouldHold { dutyAccumulator -= 1 }
                             if debugDir != nil {
                                 print(String(format: "  reel err %6.1f  vel %7.1f  hold %d  t %.3f  fish %.1f  bar %.1f",
-                                             reading.fish - reading.bar, barSpeed * width, shouldHold ? 1 : 0, frame.time, reading.fish, reading.bar))
+                                             (fish - bar) * width, barSpeed * width, shouldHold ? 1 : 0, frame.time, fish * width, bar * width))
                                 if frame.time - debugReelSaved >= 0.5 {
                                     saveDebug(frame.image, String(format: "reel%d_%.2f", castCount, frame.time))
                                     debugReelSaved = frame.time
@@ -1582,7 +1899,9 @@ func run() async {
                         if stage == "bite" { print("Reel bar detected."); castActivity = true }
                         stage = "reel"
                         lastSeen = now
-                    } else if stage == "reel" && now.timeIntervalSince(lastSeen) > 0.25 { // brief misreads mid-reel aren't the end
+                    } else if stage == "reel" && missingTrackFrames >= 4 &&
+                                reelObservationTime - firstMissingTrack >= 0.20 &&
+                                hostTime() - reelObservationTime < 0.10 {
                         // Reel UI gone (usually a catch). The button is often down at that instant and the game
                         // starts charging a cast from it, so keep holding and time the release like a normal cast.
                         // No meter within 0.6 s -> casting lets go and recasts; reel back -> casting returns here.
@@ -1595,15 +1914,37 @@ func run() async {
                         untimedCast = false
                         meterTracks = []
                         meterLock = nil
-                pendingFillTime = nil
+                        pendingFillTime = nil
                         debugHold = 0
                         pressTime = hostTime()
-                        // The button was already down when the fish was caught, so the game started charging at the catch:
-                        // the last frame the reel was still on screen, ~0.1 s before we noticed it was gone.
-                        chargeStart = lastFrameTime > 0 ? min(pressTime, lastFrameTime) : pressTime
+                        chargeStart = pressTime
+                        missingTrackFrames = 0
+                        reelHistory = []
+                        reelWidth = nil
+                        pendingFish = nil
                         since = now
                         castRetryUntil = now + 5
                         stage = "casting"
+                    } else if stage == "reel" {
+                        // Predict only on fresh frames and for a short gap. Predicted positions never train the controller.
+                        let time = hostTime()
+                        var shouldHold = held
+                        if let last = reelHistory.last, time - last.t <= 0.10 {
+                            if latest?.time == reelObservationTime, reelObservationTime > lastFrameTime {
+                                lastFrameTime = reelObservationTime
+                                let (error, speed) = predictReel(history: reelHistory, sent: sentInputs, now: time, physics: rodPhysics)
+                                dutyAccumulator += reelDuty(error: error, barSpeed: speed, trim: reelTrim, barWidth: reelWidth ?? 0.2)
+                                shouldHold = dutyAccumulator >= 0.5
+                                if shouldHold { dutyAccumulator -= 1 }
+                            }
+                        } else if now.timeIntervalSince(lastSeen) > 0.10 {
+                            shouldHold = false
+                        }
+                        if shouldHold != held {
+                            mouse(shouldHold, at: point, pid: targetPID)
+                            held = shouldHold
+                            sentInputs.append((time, held))
+                        }
                     } else if stage == "bite", let frame = try reader.latest(), frame.time > lastShakeTime,
                               let shake = seeShake(frame) {
                         let button = shake.point
@@ -1679,7 +2020,8 @@ func run() async {
                 }
             case "settle" where now.timeIntervalSince(since) >= 0.4:
                 // Recast as soon as the reel UI is gone; casting retries if the click is swallowed.
-                if let frame = try? reader.latest(), sample(frame.image) != nil {
+                guard let frame = try? reader.latest(), hostTime() - frame.time < 0.2 else { break }
+                if observeReel(frame.image).trackVisible {
                     // The minigame is still on: go back to steering instead of casting into it.
                     stage = "reel"
                     lastSeen = now
