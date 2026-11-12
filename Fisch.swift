@@ -487,7 +487,7 @@ func reelDuty(error: Double, barSpeed: Double, trim: Double, barWidth: Double = 
 struct BarPhysics { var push = 1.18, pull = 1.42, drag = 1.0 } // track widths/s^2, and 1/s
 
 func advanceReelBar(_ bar: inout Double, speed: inout Double, from start: Double, to end: Double,
-                    sent: [(t: Double, held: Bool)], physics: BarPhysics) {
+                    sent: [(t: Double, held: Bool)], physics: BarPhysics, barWidth: Double = 0) {
     let lag = 0.14
     var t = start
     while t < end {
@@ -495,12 +495,17 @@ func advanceReelBar(_ bar: inout Double, speed: inout Double, from start: Double
         let held = sent.last { $0.t <= t - lag }?.held ?? false
         speed += ((held ? physics.push : -physics.pull) - physics.drag * speed) * dt
         bar += speed * dt
+        let edge = barWidth / 2
+        if bar < edge || bar > 1 - edge {
+            bar = min(1 - edge, max(edge, bar))
+            speed = 0
+        }
         t += dt
     }
 }
 
 func predictReel(history: [(t: Double, bar: Double, fish: Double)], sent: [(t: Double, held: Bool)], now: Double,
-                 physics: BarPhysics = BarPhysics()) -> (error: Double, barSpeed: Double) {
+                 physics: BarPhysics = BarPhysics(), barWidth: Double = 0) -> (error: Double, barSpeed: Double) {
     let lag = 0.14
     guard let last = history.last else { return (0, 0) }
     var (bar, fish, barSpeed, fishSpeed) = (last.bar, last.fish, 0.0, 0.0)
@@ -511,22 +516,25 @@ func predictReel(history: [(t: Double, bar: Double, fish: Double)], sent: [(t: D
         bar = history.map(\.bar).reduce(0, +) / Double(history.count) + barSpeed * (now - meanT)
         fish = history.map(\.fish).reduce(0, +) / Double(history.count) + fishSpeed * (now - meanT)
     }
-    advanceReelBar(&bar, speed: &barSpeed, from: now, to: now + lag, sent: sent, physics: physics)
-    let target = min(1, max(0, fish + fishSpeed * lag))
+    advanceReelBar(&bar, speed: &barSpeed, from: now, to: now + lag, sent: sent, physics: physics, barWidth: barWidth)
+    let edge = barWidth / 2
+    let target = min(1 - edge, max(edge, fish + fishSpeed * lag))
     return (target - bar, barSpeed)
 }
 
 // Rods differ a lot (Plastic ~+1.32/-1.35, Artisan ~+1.03/-1.50, Random Rod ~+0.83/-0.80 with drag ~3/s),
 // so measure the rod during the reel: fit acceleration over short windows of bar positions against how much
 // of the window the button was held (0.14 s earlier) and the bar's speed. Returns nil until there's enough data.
-func fitBarPhysics(_ bars: [(t: Double, bar: Double)], sent: [(t: Double, held: Bool)]) -> BarPhysics? {
+func fitBarPhysics(_ bars: [(t: Double, bar: Double)], sent: [(t: Double, held: Bool)],
+                   barWidth: Double = 0) -> BarPhysics? {
+    let edge = max(0.06, barWidth / 2 + 0.02)
     var rows: [(held: Double, speed: Double, accel: Double)] = []
     var i = 0
     while i + 6 < bars.count {
         let window = Array(bars[i...(i + 6)])
         i += 3
         guard let first = window.first, let last = window.last, last.t - first.t <= 0.3,
-              window.allSatisfy({ (0.06...0.94).contains($0.bar) }) else { continue } // ends clamp the bar
+              window.allSatisfy({ (edge...(1 - edge)).contains($0.bar) }) else { continue } // ends clamp the bar
         // Quadratic fit bar = a + b*t + c*t^2 via normal equations (3x3).
         let ts = window.map { $0.t - first.t }, ys = window.map(\.bar)
         func sum(_ f: (Int) -> Double) -> Double { (0..<ts.count).map(f).reduce(0, +) }
@@ -1159,6 +1167,20 @@ func mouse(_ down: Bool, at point: CGPoint, pid: pid_t) {
     }
 }
 
+func reelSpace(_ down: Bool, pid: pid_t) {
+    let action = down ? "space down" : "space up"
+    if replayClock != nil { replayInput(action); return }
+    recordEvent(action)
+    lastInputTime = Date()
+    let event = CGEvent(keyboardEventSource: nil, virtualKey: 49, keyDown: down)
+    event?.flags = []
+    if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+        event?.post(tap: .cghidEventTap)
+    } else if !down {
+        event?.postToPid(pid)
+    }
+}
+
 // MARK: - Command line and fishing loop
 
 @MainActor
@@ -1205,6 +1227,11 @@ func run() async {
         precondition(reelDuty(error: 0.02, barSpeed: 0.08, trim: 0, barWidth: 0.05) < 0.505)
         // Bar still, nothing held for a while: in 0.14 s it sags 0.5 * 1.42 * 0.14^2 ~ 0.014 track widths.
         let still = (0..<5).map { (t: Double($0) * 0.02, bar: 0.5, fish: 0.5) }
+        for (bar, fish, held) in [(0.1, 0.0, false), (0.9, 1.0, true)] {
+            let pinned = predictReel(history: [(0, bar, fish)], sent: [(-1, held)], now: 0,
+                                     barWidth: 0.2)
+            precondition(abs(pinned.error) < 1e-9 && pinned.barSpeed == 0)
+        }
         let sag = predictReel(history: still, sent: [(-1, false)], now: 0.08)
         precondition(abs(sag.error - 0.0139) < 0.001 && sag.barSpeed < 0)
         // A press already in flight is counted: same scene, held since 0.2 s ago -> bar rises instead.
@@ -1535,7 +1562,10 @@ func run() async {
             escWasDown = escNow
             let typed = !closed && !escape && poll(&terminalInput, 1, 0) > 0
             if closed || escape || typed {
-                if held { mouse(false, at: point, pid: targetPID) }
+                if held {
+                    if stage == "reel" { reelSpace(false, pid: targetPID) }
+                    else { mouse(false, at: point, pid: targetPID) }
+                }
                 held = false
                 cast = nil
                 frames?.stop()
@@ -1622,6 +1652,8 @@ func run() async {
                     reelCheckTime = frame.time
                     reelFrames = hostTime() - frame.time < 0.2 && observeReel(frame.image).reading != nil ? reelFrames + 1 : 0
                     if reelFrames >= 6 { // a fading reel shows for a few frames after the catch; don't bounce back into it
+                        if held { mouse(false, at: point, pid: targetPID) }
+                        held = false
                         stage = "reel"
                         lastSeen = now
                         break
@@ -1799,7 +1831,7 @@ func run() async {
                             var bar = $0.bar
                             var speed = slope(reelHistory.map { ($0.t, $0.bar) })
                             advanceReelBar(&bar, speed: &speed, from: $0.t, to: $0.t + min(0.12, age),
-                                           sent: sentInputs, physics: rodPhysics)
+                                           sent: sentInputs, physics: rodPhysics, barWidth: reelWidth ?? 0)
                             return min(1, max(0, bar))
                         }
                         let observation = observeReel(frame.image,
@@ -1846,7 +1878,7 @@ func run() async {
                                pendingFish.map({ abs($0 - fish) < 0.03 }) != true {
                                 pendingFish = fish
                                 if held, hostTime() - last.t > 0.10 {
-                                    mouse(false, at: point, pid: targetPID)
+                                    reelSpace(false, pid: targetPID)
                                     held = false
                                     sentInputs.append((hostTime(), false))
                                 }
@@ -1864,17 +1896,18 @@ func run() async {
                             // between reels so later reels start from what was learned.
                             if barLog.last?.bar != bar { barLog.append((frame.time, bar)) }
                             barLog.removeAll { frame.time - $0.t > 3 }
-                            if hostNow - physicsFitTime > 0.5, let fitted = fitBarPhysics(barLog, sent: sentInputs) {
+                            if hostNow - physicsFitTime > 0.5, let fitted = fitBarPhysics(barLog, sent: sentInputs, barWidth: reelWidth ?? 0) {
                                 physicsFitTime = hostNow
                                 rodPhysics = BarPhysics(push: 0.7 * rodPhysics.push + 0.3 * fitted.push,
                                                         pull: 0.7 * rodPhysics.pull + 0.3 * fitted.pull,
                                                         drag: 0.7 * rodPhysics.drag + 0.3 * fitted.drag)
                                 if debugDir != nil { print(String(format: "  rod physics push %.2f pull %.2f drag %.2f", rodPhysics.push, rodPhysics.pull, rodPhysics.drag)) }
                             }
-                            let (error, barSpeed) = predictReel(history: reelHistory, sent: sentInputs, now: hostNow, physics: rodPhysics)
+                            let (error, barSpeed) = predictReel(history: reelHistory, sent: sentInputs, now: hostNow, physics: rodPhysics, barWidth: reelWidth ?? 0)
                             let duty = reelDuty(error: error, barSpeed: barSpeed, trim: reelTrim, barWidth: reelWidth ?? reading.barWidth)
                             // Learn the trim only while not maxed out, so it can't wind up during a long chase.
-                            if duty > 0 && duty < 1 { reelTrim = min(0.4, max(-0.4, reelTrim + 4 * error * dt)) }
+                            let edge = (reelWidth ?? reading.barWidth) / 2
+                            if duty > 0 && duty < 1 && bar > edge + 0.02 && bar < 1 - edge - 0.02 { reelTrim = min(0.4, max(-0.4, reelTrim + 4 * error * dt)) }
                             dutyAccumulator += duty
                             let shouldHold = dutyAccumulator >= 0.5
                             if shouldHold { dutyAccumulator -= 1 }
@@ -1887,7 +1920,7 @@ func run() async {
                                 }
                             }
                             if shouldHold != held {
-                                mouse(shouldHold, at: point, pid: targetPID)
+                                reelSpace(shouldHold, pid: targetPID)
                                 sentInputs.append((hostNow, shouldHold))
                                 // Keep the last 3 s of inputs (for the physics fit) plus the one before (its state still applies).
                                 if let firstRecent = sentInputs.firstIndex(where: { hostNow - $0.t <= 3 }), firstRecent > 1 {
@@ -1902,29 +1935,16 @@ func run() async {
                     } else if stage == "reel" && missingTrackFrames >= 4 &&
                                 reelObservationTime - firstMissingTrack >= 0.20 &&
                                 hostTime() - reelObservationTime < 0.10 {
-                        // Reel UI gone (usually a catch). The button is often down at that instant and the game
-                        // starts charging a cast from it, so keep holding and time the release like a normal cast.
-                        // No meter within 0.6 s -> casting lets go and recasts; reel back -> casting returns here.
-                        if !held { mouse(true, at: point, pid: targetPID) }
-                        held = true
-                        print("Reel ended; holding into the next cast.")
-                        sawCastMeter = false
-                        fills = []
-                        reelFrames = 0
-                        untimedCast = false
-                        meterTracks = []
-                        meterLock = nil
-                        pendingFillTime = nil
-                        debugHold = 0
-                        pressTime = hostTime()
-                        chargeStart = pressTime
+                        if held { reelSpace(false, pid: targetPID) }
+                        held = false
+                        print("Reel ended; waiting to recast.")
                         missingTrackFrames = 0
                         reelHistory = []
                         reelWidth = nil
                         pendingFish = nil
                         since = now
                         castRetryUntil = now + 5
-                        stage = "casting"
+                        stage = "settle"
                     } else if stage == "reel" {
                         // Predict only on fresh frames and for a short gap. Predicted positions never train the controller.
                         let time = hostTime()
@@ -1932,7 +1952,7 @@ func run() async {
                         if let last = reelHistory.last, time - last.t <= 0.10 {
                             if latest?.time == reelObservationTime, reelObservationTime > lastFrameTime {
                                 lastFrameTime = reelObservationTime
-                                let (error, speed) = predictReel(history: reelHistory, sent: sentInputs, now: time, physics: rodPhysics)
+                                let (error, speed) = predictReel(history: reelHistory, sent: sentInputs, now: time, physics: rodPhysics, barWidth: reelWidth ?? 0)
                                 dutyAccumulator += reelDuty(error: error, barSpeed: speed, trim: reelTrim, barWidth: reelWidth ?? 0.2)
                                 shouldHold = dutyAccumulator >= 0.5
                                 if shouldHold { dutyAccumulator -= 1 }
@@ -1941,7 +1961,7 @@ func run() async {
                             shouldHold = false
                         }
                         if shouldHold != held {
-                            mouse(shouldHold, at: point, pid: targetPID)
+                            reelSpace(shouldHold, pid: targetPID)
                             held = shouldHold
                             sentInputs.append((time, held))
                         }
@@ -2011,7 +2031,7 @@ func run() async {
                         stage = "cast"
                     }
                 } catch {
-                    if held { mouse(false, at: point, pid: targetPID) }
+                    if held { reelSpace(false, pid: targetPID) }
                     held = false
                     cast = nil
                     frames?.stop()
