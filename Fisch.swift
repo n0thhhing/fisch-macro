@@ -392,7 +392,16 @@ func observeReel(_ image: CGImage, expectedBar: Double? = nil, expectedWidth: Do
                 // Arrows cut through the middle rows, while the bar reaches the outer rows.
                 let inside = rows.map { brightness(x, $0) }.sorted()[3]
                 let outside = max(brightness(x, y - margin), brightness(x, y + margin))
-                return inside >= 65 && (inside > outside + 15 || inside >= 150)
+                if inside >= 65 && (inside > outside + 15 || inside >= 150) { return true }
+                // The inactive bar is brown even when the scenery above and below is brighter.
+                func warmth(_ row: Int) -> Int {
+                    let i = row * bytesPerRow + x * 4
+                    return Int(pixels[i]) - Int(pixels[i + 2])
+                }
+                let outsideWarmth = max(0, warmth(y - margin), warmth(y + margin))
+                return rows.filter { row in
+                    (54...145).contains(brightness(x, row)) && warmth(row) >= outsideWarmth + 14
+                }.count >= 3
             }
             let inset = min(probe * 2, (end - start) / 4)
             guard isBar(start + inset), isBar(end - inset) else { continue }
@@ -1255,7 +1264,7 @@ func run() async {
         precondition(!meterClimbs([(0.1, 0), (0.1, 1), (0.1, 2), (0.11, 3)]))     // static XP bar
         precondition(!meterClimbs([(0.7, 0), (0.1, 1), (0.6, 2), (0.05, 3)]))     // flickering glow
         func reelFixture(width: Int, height: Int, bar: Range<Int>?, fish: Int?, background: UInt8,
-                         railVisible: Bool = true) -> CGImage {
+                         railVisible: Bool = true, dim: Bool = false) -> CGImage {
             let region = reelRegion(width, height)
             let scale = Double(height) / 984
             let originX = Int(region.minX), originY = Int(region.minY)
@@ -1265,13 +1274,15 @@ func run() async {
                 for y in ys {
                     for x in xs {
                         let i = ((originY + middle + Int(Double(y) * scale)) * width + originX + x) * 4
-                        rgba[i] = shade; rgba[i + 1] = shade; rgba[i + 2] = shade
+                        rgba[i] = shade
+                        rgba[i + 1] = dim && shade == 83 ? 71 : shade
+                        rgba[i + 2] = dim && shade == 83 ? 60 : shade
                     }
                 }
             }
             let inset = Int(region.width * 0.06)
             if railVisible { paint(inset..<(Int(region.width) - inset), -15..<16, 28) }
-            if let bar { paint(bar, -18..<19, 219) }
+            if let bar { paint(bar, -18..<19, dim ? 83 : 219) }
             if let fish { paint((fish - 2)..<(fish + 3), -16..<16, 2) }
             return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
                            space: CGColorSpace(name: CGColorSpace.sRGB)!,
@@ -1288,6 +1299,8 @@ func run() async {
             let gone = reelFixture(width: 1710, height: 984, bar: nil, fish: nil, background: background, railVisible: false)
             guard case .absent = observeReel(gone) else { preconditionFailure("Missing reel geometry") }
         }
+        let dimBar = reelFixture(width: 1710, height: 984, bar: 47..<300, fish: 610, background: 170, dim: true)
+        precondition(observeReel(dimBar).reading.map { abs($0.barWidth - 0.365) < 0.025 } == true)
         let resized = reelFixture(width: 1280, height: 720, bar: 165..<191, fish: 176, background: 130)
         precondition(observeReel(resized).reading.map { $0.barWidth < 0.07 } == true)
         print("Steering checks passed.")
