@@ -420,6 +420,19 @@ func observeReel(_ image: CGImage, expectedBar: Double? = nil, expectedWidth: Do
             else { ends.append(x) }
         }
     }
+    // A power-up box can sit over one end of the bar and hide its edge. The bar keeps its width, so with one edge
+    // seen and the other under a box, place the hidden edge from the known width.
+    var hiddenStarts = Set<Int>(), hiddenEnds = Set<Int>()
+    if let expectedWidth {
+        let span = Int((expectedWidth * width).rounded())
+        func underBox(_ x: Int) -> Bool { boxes.contains { ($0.lowerBound - probe)...($0.upperBound + probe) ~= x } }
+        for start in starts where start + span < right && underBox(start + span) {
+            ends.append(start + span); hiddenEnds.insert(start + span)
+        }
+        for end in ends where end - span > left && underBox(end - span) && !hiddenEnds.contains(end) {
+            starts.append(end - span); hiddenStarts.insert(end - span)
+        }
+    }
     var bars: [(bar: Double, width: Double, score: Double)] = []
     for start in starts {
         for end in ends where end - start >= dy(15) && Double(end - start) <= width * 0.94 {
@@ -445,7 +458,7 @@ func observeReel(_ image: CGImage, expectedBar: Double? = nil, expectedWidth: Do
                 }.count >= 3
             }
             let inset = min(probe * 2, (end - start) / 4)
-            guard isBar(start + inset), isBar(end - inset) else { continue }
+            guard hiddenStarts.contains(start) || isBar(start + inset), hiddenEnds.contains(end) || isBar(end - inset) else { continue }
             let samples = (1...15).map { start + (end - start) * $0 / 16 }
                 .filter { x in !boxes.contains(where: { $0.contains(x) }) }
             let solid = samples.filter(isBar).count
