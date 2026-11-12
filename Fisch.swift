@@ -828,6 +828,9 @@ func shakeButton(_ image: CGImage) -> CGPoint? {
         // Skip Roblox's top bar (round menu buttons) and the hotbar: real shakes appeared at 18-82% of the height.
         for cy in stride(from: max(rMax + rim, h / 10), to: min(h - rMax - rim, h * 9 / 10), by: max(2, rMin / 4)) {
             for cx in stride(from: rMax + rim, to: w - rMax - rim, by: max(2, rMin / 4)) {
+                // Background mode: Roblox isn't focused, so its chat text stays on screen and looks like rings. Real shakes
+                // almost never appear in that top-left box.
+                if backgroundMode, cx < w * 28 / 100, cy > h * 12 / 100, cy < h * 50 / 100 { continue }
                 // Every light pixel with a clearly darker pixel just outside it is a ring candidate.
                 var candidates: [[Int]] = []
                 var misses = 0
@@ -1168,10 +1171,93 @@ func shakeSelected(_ image: CGImage, at centre: CGPoint) -> Bool {
     return hits >= 10
 }
 
+// Background mode (FISCH_BACKGROUND=1): Roblox keeps running behind other apps and the real cursor and keyboard stay
+// yours. Input goes straight to Roblox's process; first Roblox is told its window became key without raising it
+// (private SkyLight call, as window managers use), otherwise it ignores events while another app is in front.
+let backgroundMode = ProcessInfo.processInfo.environment["FISCH_BACKGROUND"] == "1"
+nonisolated(unsafe) var lastWake = 0.0
+
+func wakeRoblox(pid: pid_t) {
+    guard backgroundMode, robloxWindowID != 0, CACurrentMediaTime() - lastWake > 0.2 else { return }
+    lastWake = CACurrentMediaTime()
+    typealias Post = @convention(c) (UnsafeRawPointer, UnsafeMutablePointer<UInt8>) -> Int32
+    typealias GetPSN = @convention(c) (pid_t, UnsafeMutablePointer<ProcessSerialNumber>) -> Int32
+    guard let sky = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_NOW),
+          let post = dlsym(sky, "SLPSPostEventRecordTo").map({ unsafeBitCast($0, to: Post.self) }),
+          let getPSN = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "GetProcessForPID").map({ unsafeBitCast($0, to: GetPSN.self) }) else { return }
+    var psn = ProcessSerialNumber()
+    guard getPSN(pid, &psn) == 0 else { return }
+    var bytes = [UInt8](repeating: 0, count: 0xf8)
+    bytes[0x04] = 0xf8; bytes[0x3a] = 0x10
+    var window = robloxWindowID
+    withUnsafeBytes(of: &window) { for i in 0..<4 { bytes[0x3c + i] = $0[i] } }
+    for i in 0..<16 { bytes[0x20 + i] = 0xff }
+    for kind: UInt8 in [0x01, 0x02] {
+        bytes[0x08] = kind
+        withUnsafePointer(to: &psn) { _ = post(UnsafeRawPointer($0), &bytes) }
+    }
+}
+
+// The cast is a mouse hold, and Roblox only sees a real (hardware-level) button for it, so in background mode Roblox
+// comes to the front for just that hold and the previous app and cursor position are restored right after.
+nonisolated(unsafe) var previousApp: NSRunningApplication?
+nonisolated(unsafe) var previousCursor: CGPoint?
+
+// A background program can't just ask another app to activate on current macOS; LaunchServices' `open` can.
+func bringForward(bundle: String) {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+    process.arguments = ["-b", bundle]
+    try? process.run()
+}
+
+// NSWorkspace.frontmostApplication only updates while the run loop turns, so ask the window server who is on top.
+func frontmostPID() -> pid_t? {
+    let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    return windows.first { ($0[kCGWindowLayer as String] as? Int) == 0 && ($0[kCGWindowAlpha as String] as? Double ?? 1) > 0 }?[kCGWindowOwnerPID as String] as? pid_t
+}
+
+func holdMouse(_ down: Bool, at point: CGPoint, pid: pid_t) {
+    if down {
+        if let frontPID = frontmostPID(), frontPID != pid { previousApp = NSRunningApplication(processIdentifier: frontPID) }
+        previousCursor = previousCursor ?? CGEvent(source: nil)?.location
+        bringForward(bundle: "com.roblox.RobloxPlayer")
+        for _ in 0..<150 where frontmostPID() != pid { usleep(10_000) }
+        usleep(40_000) // let Roblox settle as the active window
+    }
+    guard frontmostPID() == pid else {
+        print("Background mode: Roblox did not come forward; the cast press was skipped.")
+        return
+    }
+    let event = CGEvent(mouseEventSource: nil, mouseType: down ? .leftMouseDown : .leftMouseUp, mouseCursorPosition: point, mouseButton: .left)
+    event?.flags = []
+    event?.post(tap: .cghidEventTap)
+    if !down {
+        if let previousApp, !previousApp.isTerminated, let bundle = previousApp.bundleIdentifier { bringForward(bundle: bundle) }
+        if let previousCursor { CGWarpMouseCursorPosition(previousCursor) }
+        (previousApp, previousCursor) = (nil, nil)
+    }
+}
+
+func postToRoblox(_ event: CGEvent?, pid: pid_t, mouse: Bool = false, down: Bool = false) {
+    wakeRoblox(pid: pid)
+    if mouse {
+        event?.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(robloxWindowID))
+        event?.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(robloxWindowID))
+        event?.setIntegerValueField(.mouseEventClickState, value: 1)
+        event?.setDoubleValueField(.mouseEventPressure, value: down ? 1 : 0)
+    }
+    event?.postToPid(pid)
+}
+
 func pressKey(_ code: CGKeyCode, pid: pid_t) {
     if replayClock != nil { replayInput("key \(code)"); return }
     recordEvent("key \(code)")
     lastInputTime = Date()
+    if backgroundMode {
+        for down in [true, false] { postToRoblox(CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down), pid: pid); usleep(20_000) }
+        return
+    }
     guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
     for down in [true, false] {
         CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)?.post(tap: .cghidEventTap)
@@ -1183,14 +1269,16 @@ func click(at point: CGPoint, pid: pid_t, direct: Bool = false) async {
     if replayClock != nil { replayInput("click \(Int(point.x)) \(Int(point.y))"); return }
     recordEvent("click \(Int(point.x)) \(Int(point.y))")
     lastInputTime = Date()
-    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+    guard backgroundMode || NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
     // Roblox reads input once per game frame, so move, press and release on separate frames.
     // `direct` sends the events to Roblox itself instead of the window under the cursor, for spots covered by
     // an always-on-top window (e.g. a floating chat window) that would otherwise take the click and the focus.
     func send(_ type: CGEventType) {
         guard let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: .left) else { return }
         event.flags = []
-        if direct {
+        if backgroundMode {
+            postToRoblox(event, pid: pid, mouse: true, down: type == .leftMouseDown)
+        } else if direct {
             // Tag the event with Roblox's window so it is handled as a click on that window, not dropped.
             event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(robloxWindowID))
             event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(robloxWindowID))
@@ -1199,7 +1287,7 @@ func click(at point: CGPoint, pid: pid_t, direct: Bool = false) async {
             event.post(tap: .cghidEventTap)
         }
     }
-    if direct { CGWarpMouseCursorPosition(point) } // Roblox may read the cursor position itself
+    if direct && !backgroundMode { CGWarpMouseCursorPosition(point) } // Roblox may read the cursor position itself
     send(.mouseMoved)
     try? await Task.sleep(for: .milliseconds(30))
     send(.leftMouseDown)
@@ -1241,7 +1329,9 @@ func mouse(_ down: Bool, at point: CGPoint, pid: pid_t) {
     let event = CGEvent(mouseEventSource: nil, mouseType: down ? .leftMouseDown : .leftMouseUp,
             mouseCursorPosition: point, mouseButton: .left)
     event?.flags = []
-    if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+    if backgroundMode {
+        holdMouse(down, at: point, pid: pid)
+    } else if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
         event?.post(tap: .cghidEventTap)
     } else if !down {
         event?.postToPid(pid)
@@ -1255,7 +1345,9 @@ func reelSpace(_ down: Bool, pid: pid_t) {
     lastInputTime = Date()
     let event = CGEvent(keyboardEventSource: nil, virtualKey: 49, keyDown: down)
     event?.flags = []
-    if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+    if backgroundMode {
+        postToRoblox(event, pid: pid)
+    } else if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
         event?.post(tap: .cghidEventTap)
     } else if !down {
         event?.postToPid(pid)
@@ -1657,7 +1749,7 @@ func run() async {
             // Waiting: start on Return here, or on = pressed in Roblox; = stops it too. Neither Roblox nor Fisch uses =,
             // so the toggle never does anything in the game (Escape opens Roblox's menu; Fisch uses `).
             if !idlePrompted {
-                print("Equip your rod and face water. Press = in Roblox (or Return here) to start; type q and Return to quit.")
+                print(backgroundMode ? "Background mode (Roblox comes forward only for each cast). Equip your rod and face water. Press Control+= anywhere (or Return here) to start; type q and Return to quit." : "Equip your rod and face water. Press = in Roblox (or Return here) to start; type q and Return to quit.")
                 idlePrompted = true
             }
             var start = false
@@ -1665,8 +1757,9 @@ func run() async {
                 guard let command = readLine(), command.lowercased() != "q" else { return }
                 start = command.isEmpty
             }
-            let escDown = CGEventSource.keyState(.combinedSessionState, key: 24) // kVK_ANSI_Equal (=)
-            let robloxInFront = NSWorkspace.shared.frontmostApplication?.bundleIdentifier == robloxID
+            let controlHeld = CGEventSource.flagsState(.combinedSessionState).contains(.maskControl)
+            let escDown = CGEventSource.keyState(.combinedSessionState, key: 24) && (!backgroundMode || controlHeld) // = (Control+= in background mode)
+            let robloxInFront = backgroundMode || NSWorkspace.shared.frontmostApplication?.bundleIdentifier == robloxID
             if escDown && !escWasDown && robloxInFront {
                 start = true
             }
@@ -1677,14 +1770,14 @@ func run() async {
             }
             idlePrompted = false
             guard let roblox = NSRunningApplication.runningApplications(withBundleIdentifier: robloxID).first,
-                  roblox.activate() else {
+                  backgroundMode || roblox.activate() else {
                 print("Could not focus Roblox. Open the game first.")
                 continue
             }
-            for _ in 0..<40 where NSWorkspace.shared.frontmostApplication?.processIdentifier != roblox.processIdentifier {
+            for _ in 0..<40 where !backgroundMode && NSWorkspace.shared.frontmostApplication?.processIdentifier != roblox.processIdentifier {
                 try? await Task.sleep(for: .milliseconds(50))
             }
-            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == roblox.processIdentifier,
+            guard backgroundMode || NSWorkspace.shared.frontmostApplication?.processIdentifier == roblox.processIdentifier,
                   let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]],
                   let window = windows.first(where: {
                       $0[kCGWindowOwnerPID as String] as? pid_t == roblox.processIdentifier &&
@@ -1732,9 +1825,10 @@ func run() async {
         }
 
         if let point = cast, !replaying {
-            let closed = NSWorkspace.shared.frontmostApplication?.processIdentifier != targetPID
+            let closed = !backgroundMode && NSWorkspace.shared.frontmostApplication?.processIdentifier != targetPID
             // React to a new press only: the press that started fishing may still be held down.
-            let escNow = CGEventSource.keyState(.combinedSessionState, key: 24) // kVK_ANSI_Equal (=)
+            let escNow = CGEventSource.keyState(.combinedSessionState, key: 24)
+                && (!backgroundMode || CGEventSource.flagsState(.combinedSessionState).contains(.maskControl)) // kVK_ANSI_Equal (=)
             let escape = escNow && !escWasDown
             escWasDown = escNow
             let typed = !closed && !escape && poll(&terminalInput, 1, 0) > 0
@@ -1812,7 +1906,7 @@ func run() async {
                 held = true
                 pressTime = hostTime()
                 chargeStart = pressTime // a fresh press starts the charge
-                since = now
+                since = wallNow() // not `now`: bringing Roblox forward in background mode can take most of a second
                 stage = "casting"
             case "casting":
                 // A shake button means the line is already out (the cast went through without a readable meter):
