@@ -1278,7 +1278,34 @@ struct RouteEvent: Codable {
 
 let fischPlaceID = "16732694052" // Fisch, https://www.roblox.com/games/16732694052/Fisch
 let programDirectory = (Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])).resolvingSymlinksInPath().deletingLastPathComponent()
-let routeURL = programDirectory.appendingPathComponent("route.json")
+func routeURL(_ name: String) -> URL { programDirectory.appendingPathComponent(name + ".json") }
+func hasRoute(_ name: String) -> Bool { FileManager.default.fileExists(atPath: routeURL(name).path) }
+
+// The disconnect prompt, remembered as a small grey picture of the middle of the window, so a prompt that just sits there
+// can be told apart from the game (see --record-route rejoin).
+let promptTemplateURL = programDirectory.appendingPathComponent("rejoin-template.json")
+struct PromptTemplate: Codable { var w: Int; var h: Int; var pixels: [UInt8] }
+
+func centreThumbnail(_ image: CGImage) -> PromptTemplate? {
+    let (w, h) = (48, 32)
+    let crop = CGRect(x: Double(image.width) * 0.3, y: Double(image.height) * 0.3, width: Double(image.width) * 0.4, height: Double(image.height) * 0.4)
+    guard let part = image.cropping(to: crop) else { return nil }
+    var pixels = [UInt8](repeating: 0, count: w * h)
+    let drawn = pixels.withUnsafeMutableBytes { bytes -> Bool in
+        guard let ctx = CGContext(data: bytes.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w, space: CGColorSpaceCreateDeviceGray(),
+                                  bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
+        ctx.interpolationQuality = .medium
+        ctx.draw(part, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return true
+    }
+    return drawn ? PromptTemplate(w: w, h: h, pixels: pixels) : nil
+}
+
+func looksLikePrompt(_ image: CGImage, template: PromptTemplate) -> Bool {
+    guard let now = centreThumbnail(image), now.pixels.count == template.pixels.count else { return false }
+    let difference = zip(now.pixels, template.pixels).map { abs(Int($0) - Int($1)) }.reduce(0, +)
+    return Double(difference) / Double(now.pixels.count) < 14
+}
 
 nonisolated(unsafe) var routeEvents: [RouteEvent] = []
 nonisolated(unsafe) var routeStart = 0.0
@@ -1326,7 +1353,7 @@ func routeCallback(_ proxy: CGEventTapProxy, _ type: CGEventType, _ event: CGEve
 
 // --record-route: walk from spawn to the fishing spot in Roblox; stand still for a second, then press Control+=.
 @MainActor
-func recordRoute() async {
+func recordRoute(name: String = "route") async {
     guard CGPreflightListenEventAccess() || CGRequestListenEventAccess() else {
         print("Recording needs Input Monitoring permission (System Settings → Privacy & Security → Input Monitoring) for this terminal app.")
         return
@@ -1343,13 +1370,28 @@ func recordRoute() async {
     let source = CFMachPortCreateRunLoopSource(nil, tap, 0)
     CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
     NSRunningApplication(processIdentifier: window.pid)?.activate()
-    print("Make sure you are at your spawn point in Roblox. Recording starts in 5 seconds...")
+    print(name == "rejoin" ? "Have the disconnect prompt on screen in Roblox. Recording starts in 5 seconds..."
+                           : "Make sure you are at your spawn point in Roblox. Recording starts in 5 seconds...")
     for n in stride(from: 5, through: 1, by: -1) { print("\(n)..."); try? await Task.sleep(for: .seconds(1)) }
     routeFrame = robloxWindow()?.frame ?? window.frame
+    if name == "rejoin" {
+        // Remember what the prompt looks like, for spotting it later.
+        if let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true),
+           let game = content.windows.first(where: { $0.windowID == window.id }) {
+            let config = SCStreamConfiguration()
+            (config.width, config.height) = (Int(window.frame.width), Int(window.frame.height))
+            if let image = try? await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: game), configuration: config),
+               let template = centreThumbnail(image), let data = try? JSONEncoder().encode(template) {
+                try? data.write(to: promptTemplateURL)
+                print("Saved a picture of the prompt for spotting it later.")
+            }
+        }
+    }
     routeEvents = []
     routeStopped = false
     routeStart = CACurrentMediaTime()
-    print("Recording: walk to your fishing spot, stand still for a second, then press Control+= to finish.")
+    print(name == "rejoin" ? "Recording: click through the prompt to get back into the game (Reconnect, or the Servers tab and a server), then press Control+= to finish."
+                           : "Recording: walk to your fishing spot, stand still for a second, then press Control+= to finish.")
     while !routeStopped { try? await Task.sleep(for: .milliseconds(50)) }
     let end = CACurrentMediaTime() - routeStart
     // Drop the moment of reaching for the finish chord, then make sure every key and button that was pressed gets released.
@@ -1364,14 +1406,14 @@ func recordRoute() async {
     for c in downKeys { events.append(RouteEvent(t: tail, k: "key", c: c, d: false)) }
     for c in downMods { events.append(RouteEvent(t: tail, k: "mod", c: c, d: false)) }
     for c in downButtons { events.append(RouteEvent(t: tail, k: "btn", c: c, d: false, x: events.last?.x ?? 0.5, y: events.last?.y ?? 0.5)) }
-    guard events.contains(where: { $0.k == "key" }) else { print("No key presses were recorded, so nothing was saved. (Is Input Monitoring on for this terminal?)"); return }
-    try? JSONEncoder().encode(events).write(to: routeURL)
-    print("Saved \(events.count) events (\(String(format: "%.1f", tail)) s) to \(routeURL.path).")
+    guard !events.isEmpty, name == "rejoin" || events.contains(where: { $0.k == "key" }) else { print("Nothing was recorded, so nothing was saved. (Is Input Monitoring on for this terminal?)"); return }
+    try? JSONEncoder().encode(events).write(to: routeURL(name))
+    print("Saved \(events.count) events (\(String(format: "%.1f", tail)) s) to \(routeURL(name).path).")
 }
 
 // Plays the recorded route into Roblox (which must be in front).
-func playRoute(frame: CGRect) async -> Bool {
-    guard let data = try? Data(contentsOf: routeURL), let events = try? JSONDecoder().decode([RouteEvent].self, from: data), !events.isEmpty else { return false }
+func playRoute(_ name: String = "route", frame: CGRect) async -> Bool {
+    guard let data = try? Data(contentsOf: routeURL(name)), let events = try? JSONDecoder().decode([RouteEvent].self, from: data), !events.isEmpty else { return false }
     let start = CACurrentMediaTime()
     func point(_ e: RouteEvent) -> CGPoint { CGPoint(x: frame.minX + e.x * frame.width, y: frame.minY + e.y * frame.height) }
     for e in events.sorted(by: { $0.t < $1.t }) {
@@ -1407,24 +1449,33 @@ func playRoute(frame: CGRect) async -> Bool {
 }
 
 // Joins Fisch through Roblox's deep link, waits for the game to load, walks the recorded route and equips the rod.
-func rejoinFisch() async -> Bool {
-    let open = Process()
-    open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-    open.arguments = ["roblox://placeId=\(fischPlaceID)"]
-    try? open.run()
-    var appeared = false
-    for _ in 0..<60 { // up to 2 minutes for Roblox to start
+func rejoinFisch(viaPrompt: Bool = false) async -> Bool {
+    if viaPrompt, hasRoute("rejoin") {
+        // The disconnect prompt is still up: click through it the way you did when recording (Reconnect, or Servers → a server).
+        bringRobloxForward()
         try? await Task.sleep(for: .seconds(2))
-        if !NSRunningApplication.runningApplications(withBundleIdentifier: "com.roblox.RobloxPlayer").isEmpty, robloxWindow() != nil { appeared = true; break }
+        guard let window = robloxWindow() else { return false }
+        print("Clicking through the disconnect prompt with the recorded steps.")
+        _ = await playRoute("rejoin", frame: window.frame)
+    } else {
+        let open = Process()
+        open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        open.arguments = ["roblox://placeId=\(fischPlaceID)"]
+        try? open.run()
+        var appeared = false
+        for _ in 0..<60 { // up to 2 minutes for Roblox to start
+            try? await Task.sleep(for: .seconds(2))
+            if !NSRunningApplication.runningApplications(withBundleIdentifier: "com.roblox.RobloxPlayer").isEmpty, robloxWindow() != nil { appeared = true; break }
+        }
+        guard appeared else { return false }
     }
-    guard appeared else { return false }
     let loading = Double(ProcessInfo.processInfo.environment["FISCH_JOIN_WAIT"] ?? "") ?? 50
     print("Roblox is up; waiting \(Int(loading)) s for the game to load.")
     try? await Task.sleep(for: .seconds(loading))
     bringRobloxForward()
     try? await Task.sleep(for: .seconds(2))
     guard let window = robloxWindow() else { return false }
-    if await playRoute(frame: window.frame) { print("Walked the recorded route.") }
+    if await playRoute("route", frame: window.frame) { print("Walked the recorded route.") }
     else { print("No route saved (record one with ./Fisch --record-route); fishing from wherever the game put the character.") }
     try? await Task.sleep(for: .milliseconds(1500))
     pressKey(18, pid: window.pid) // 1: equip the rod
@@ -1607,6 +1658,12 @@ func run() async {
                                    background: 0, railVisible: false, caps: true)
         precondition(observeReel(darkReel).reading.map { abs($0.barWidth - 0.355) < 0.03 } == true)
         let dimBar = reelFixture(width: 1710, height: 984, bar: 47..<300, fish: 610, background: 170, dim: true)
+        // A prompt that sits on screen is recognized by the middle of the window; other pictures are not.
+        let promptShot = reelFixture(width: 1710, height: 984, bar: nil, fish: nil, background: 90, railVisible: false)
+        if let template = centreThumbnail(promptShot) {
+            precondition(looksLikePrompt(promptShot, template: template))
+            precondition(!looksLikePrompt(reelFixture(width: 1710, height: 984, bar: nil, fish: nil, background: 200, railVisible: false), template: template))
+        } else { preconditionFailure("thumbnail") }
         // Pitch-black scenery: rail, end caps and marker are invisible, but a solid bar block still proves the track.
         precondition(observeReel(reelFixture(width: 1710, height: 984, bar: 270..<518, fish: nil, background: 0, railVisible: false)).trackVisible)
         guard case .absent = observeReel(reelFixture(width: 1710, height: 984, bar: nil, fish: nil, background: 0, railVisible: false)) else {
@@ -1720,19 +1777,20 @@ func run() async {
         return
     }
     if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--record-route" {
-        await recordRoute()
+        await recordRoute(name: CommandLine.arguments.count > 2 ? CommandLine.arguments[2] : "route")
         return
     }
     if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--reconnect" {
         // Test the rejoin on demand: leaves the current game, rejoins Fisch, walks the route, equips the rod.
-        print(await rejoinFisch() ? "Rejoined." : "Could not rejoin.")
+        print(await rejoinFisch(viaPrompt: CommandLine.arguments.contains("prompt")) ? "Rejoined." : "Could not rejoin.")
         return
     }
     if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--play-route" {
         guard let window = robloxWindow() else { print("Roblox window not found."); return }
         NSRunningApplication(processIdentifier: window.pid)?.activate()
         try? await Task.sleep(for: .seconds(1))
-        print(await playRoute(frame: window.frame) ? "Route played." : "No route saved yet: run ./Fisch --record-route first.")
+        let name = CommandLine.arguments.count > 2 ? CommandLine.arguments[2] : "route"
+        print(await playRoute(name, frame: window.frame) ? "Route played." : "No route saved yet: run ./Fisch --record-route \(name == "route" ? "" : name) first.")
         return
     }
     if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--record" {
@@ -1919,12 +1977,15 @@ func run() async {
     }
 
     var recentReconnects: [Date] = []
+    let promptTemplate: PromptTemplate? = (try? Data(contentsOf: promptTemplateURL)).flatMap { try? JSONDecoder().decode(PromptTemplate.self, from: $0) }
+    var promptSince: Date?
+    var lastPromptCheck = Date()
     var reconnectCount = 0
     var lastAliveCheck = Date()
 
     // Rejoins Fisch through Roblox's deep link, waits for it to load, walks the recorded route to the fishing spot and
     // equips the rod. Returns false if Roblox never came back.
-    func reconnect(_ reason: String) async -> Bool {
+    func reconnect(_ reason: String, viaPrompt: Bool) async -> Bool {
         print("Reconnecting (\(reason)): rejoining Fisch...")
         notify("Reconnecting: \(reason)")
         if held { if stage == "reel" { reelSpace(false, pid: targetPID) } else if let cast { mouse(false, at: cast, pid: targetPID) } }
@@ -1932,11 +1993,11 @@ func run() async {
         frames?.stop()
         frames = nil
         cast = nil
-        return await rejoinFisch()
+        return await rejoinFisch(viaPrompt: viaPrompt)
     }
 
     // Used where fishing would otherwise give up: a dropped connection looks exactly like "nothing works".
-    func giveUpOrReconnect(_ reason: String) async {
+    func giveUpOrReconnect(_ reason: String, promptPossible: Bool = true) async {
         recentReconnects.removeAll { wallNow().timeIntervalSince($0) > 7200 }
         if recentReconnects.count >= 3 {
             halt("\(reason), and it already reconnected 3 times in 2 hours", saveScreen: true)
@@ -1946,9 +2007,11 @@ func run() async {
             CGImageDestinationAddImage(out, frame.image, nil)
             CGImageDestinationFinalize(out)
         }
+        // First try the recorded clicks through the prompt (if recorded), next time the deep link, and so on.
+        let viaPrompt = promptPossible && hasRoute("rejoin") && recentReconnects.count % 2 == 0
         recentReconnects.append(wallNow())
         reconnectCount += 1
-        if await reconnect(reason) {
+        if await reconnect(reason, viaPrompt: viaPrompt) {
             autoRestart = true
             autoTries = 0
             recentRestarts = []
@@ -2168,8 +2231,23 @@ func run() async {
         if cast != nil, !replaying, wallNow().timeIntervalSince(lastAliveCheck) > 2 {
             lastAliveCheck = wallNow()
             if NSRunningApplication.runningApplications(withBundleIdentifier: robloxID).isEmpty {
-                await giveUpOrReconnect("Roblox closed")
+                await giveUpOrReconnect("Roblox closed", promptPossible: false)
                 continue
+            }
+        }
+
+        // A disconnect prompt that just sits there: same picture of the middle of the window for a long time.
+        if cast != nil, !replaying, let template = promptTemplate, wallNow().timeIntervalSince(lastPromptCheck) > 3 {
+            lastPromptCheck = wallNow()
+            if let frame = try? frames?.latest(), hostTime() - frame.time < 0.5, looksLikePrompt(frame.image, template: template) {
+                promptSince = promptSince ?? wallNow()
+                if wallNow().timeIntervalSince(promptSince ?? wallNow()) > 20 {
+                    promptSince = nil
+                    await giveUpOrReconnect("the disconnect prompt has been showing for 20 s")
+                    continue
+                }
+            } else {
+                promptSince = nil
             }
         }
 
