@@ -561,7 +561,8 @@ func fitBarPhysics(_ bars: [(t: Double, bar: Double)], sent: [(t: Double, held: 
     while i + 6 < bars.count {
         let window = Array(bars[i...(i + 6)])
         i += 3
-        guard let first = window.first, let last = window.last, last.t - first.t <= 0.3,
+        guard let first = window.first, let last = window.last, (0.08...0.24).contains(last.t - first.t),
+              zip(window, window.dropFirst()).allSatisfy({ $1.t - $0.t <= 0.055 }),
               window.allSatisfy({ (edge...(1 - edge)).contains($0.bar) }) else { continue } // ends clamp the bar
         // Quadratic fit bar = a + b*t + c*t^2 via normal equations (3x3).
         let ts = window.map { $0.t - first.t }, ys = window.map(\.bar)
@@ -574,9 +575,12 @@ func fitBarPhysics(_ bars: [(t: Double, bar: Double)], sent: [(t: Double, held: 
         let mid = (ts.first! + ts.last!) / 2
         let steps = Array(stride(from: first.t, through: last.t, by: 0.01))
         let heldShare = Double(steps.filter { t in sent.last { $0.t <= t - 0.14 }?.held ?? false }.count) / Double(max(1, steps.count))
-        rows.append((heldShare, q[1] + 2 * q[2] * mid, 2 * q[2]))
+        let acceleration = 2 * q[2]
+        guard abs(acceleration) <= 6 else { continue }
+        rows.append((heldShare, q[1] + acceleration * mid, acceleration))
     }
-    guard rows.count >= 25 else { return nil }
+    guard rows.count >= 25, rows.filter({ $0.held <= 0.35 }).count >= 4,
+          rows.filter({ $0.held >= 0.65 }).count >= 4 else { return nil }
     // accel = -pull + (push + pull) * held - drag * speed
     let fit = solve3([[Double(rows.count), rows.map(\.held).reduce(0, +), rows.map(\.speed).reduce(0, +)],
                       [rows.map(\.held).reduce(0, +), rows.map { $0.held * $0.held }.reduce(0, +), rows.map { $0.held * $0.speed }.reduce(0, +)],
@@ -1283,6 +1287,7 @@ func run() async {
             pos += spd * 0.001
             if step % 33 == 0 { simBars.append((t, pos)) }
         }
+        precondition(fitBarPhysics(simBars, sent: [(0, true)]) == nil)
         if let rod = fitBarPhysics(simBars, sent: simSent) {
             precondition(abs(rod.push - 0.8) < 0.15 && abs(rod.pull - 0.9) < 0.15 && abs(rod.drag - 3) < 1, "\(rod)")
         } else { preconditionFailure("physics fit failed") }
@@ -1509,6 +1514,15 @@ func run() async {
     var reelHistory: [(t: Double, bar: Double, fish: Double)] = []
     var dutyAccumulator = 0.0
     var reelTrim = 0.0
+    let recordedSpace: [(t: Double, held: Bool)] = clipReader?.events.compactMap { event in
+        switch event.text {
+        case "space down": return (event.time, true)
+        case "space up": return (event.time, false)
+        default: return nil
+        }
+    } ?? []
+    var recordedSpaceCursor = 0
+    var replaySpace: [(t: Double, held: Bool)] = []
     var sentInputs: [(t: Double, held: Bool)] = [(0, false)]
     var barLog: [(t: Double, bar: Double)] = []
     var rodPhysics = BarPhysics()
@@ -1627,6 +1641,15 @@ func run() async {
 
         if let point = cast, let reader = frames {
             let now = wallNow()
+            if let clock = replayClock {
+                while recordedSpaceCursor < recordedSpace.count, recordedSpace[recordedSpaceCursor].t <= clock {
+                    replaySpace.append(recordedSpace[recordedSpaceCursor])
+                    recordedSpaceCursor += 1
+                }
+                while replaySpace.count > 1, replaySpace[1].t < clock - 4 { replaySpace.removeFirst() }
+            }
+            // Only the input in the recording can explain motion in its frames.
+            let physicalInputs = recordedSpace.isEmpty ? sentInputs : replaySpace
             if let writer = clipWriter, let frame = try? reader.latest() {
                 let (w, h) = (frame.image.width, frame.image.height)
                 // The cast region is only needed (and only stored) around casts and when the reel reading is lost.
@@ -1872,7 +1895,7 @@ func run() async {
                             var bar = $0.bar
                             var speed = slope(reelHistory.map { ($0.t, $0.bar) })
                             advanceReelBar(&bar, speed: &speed, from: $0.t, to: $0.t + min(0.12, age),
-                                           sent: sentInputs, physics: rodPhysics, barWidth: reelWidth ?? 0)
+                                           sent: physicalInputs, physics: rodPhysics, barWidth: reelWidth ?? 0)
                             return min(1, max(0, bar))
                         }
                         let observation = observeReel(frame.image,
@@ -1935,16 +1958,16 @@ func run() async {
                             if frameAges.count > 20000 { frameAges.removeFirst(10000) }
                             // Learn this rod's physics from the last 3 s, refreshed twice a second; the rod is kept
                             // between reels so later reels start from what was learned.
-                            if barLog.last?.bar != bar { barLog.append((frame.time, bar)) }
-                            barLog.removeAll { frame.time - $0.t > 3 }
-                            if hostNow - physicsFitTime > 0.5, let fitted = fitBarPhysics(barLog, sent: sentInputs, barWidth: reelWidth ?? 0) {
+                            barLog.append((frame.time, bar))
+                            barLog.removeAll { frame.time - $0.t > 3.5 }
+                            if hostNow - physicsFitTime > 0.75, let fitted = fitBarPhysics(barLog, sent: physicalInputs, barWidth: reelWidth ?? 0) {
                                 physicsFitTime = hostNow
-                                rodPhysics = BarPhysics(push: 0.7 * rodPhysics.push + 0.3 * fitted.push,
-                                                        pull: 0.7 * rodPhysics.pull + 0.3 * fitted.pull,
-                                                        drag: 0.7 * rodPhysics.drag + 0.3 * fitted.drag)
+                                rodPhysics = BarPhysics(push: 0.85 * rodPhysics.push + 0.15 * fitted.push,
+                                                        pull: 0.85 * rodPhysics.pull + 0.15 * fitted.pull,
+                                                        drag: 0.85 * rodPhysics.drag + 0.15 * fitted.drag)
                                 if debugDir != nil { print(String(format: "  rod physics push %.2f pull %.2f drag %.2f", rodPhysics.push, rodPhysics.pull, rodPhysics.drag)) }
                             }
-                            let (error, barSpeed, brake) = predictReel(history: reelHistory, sent: sentInputs, now: hostNow, physics: rodPhysics, barWidth: reelWidth ?? 0)
+                            let (error, barSpeed, brake) = predictReel(history: reelHistory, sent: physicalInputs, now: hostNow, physics: rodPhysics, barWidth: reelWidth ?? 0)
                             let duty = brake ?? reelDuty(error: error, barSpeed: barSpeed, trim: reelTrim,
                                                         barWidth: reelWidth ?? reading.barWidth, hover: rodPhysics.hover)
                             // Learn the trim only while not maxed out, so it can't wind up during a long chase.
@@ -1965,7 +1988,7 @@ func run() async {
                                 reelSpace(shouldHold, pid: targetPID)
                                 sentInputs.append((hostNow, shouldHold))
                                 // Keep the last 3 s of inputs (for the physics fit) plus the one before (its state still applies).
-                                if let firstRecent = sentInputs.firstIndex(where: { hostNow - $0.t <= 3 }), firstRecent > 1 {
+                                if let firstRecent = sentInputs.firstIndex(where: { hostNow - $0.t <= 4 }), firstRecent > 1 {
                                     sentInputs.removeFirst(firstRecent - 1)
                                 }
                             }
@@ -1982,6 +2005,7 @@ func run() async {
                         print("Reel ended; waiting to recast.")
                         missingTrackFrames = 0
                         reelHistory = []
+                        barLog = []
                         reelWidth = nil
                         pendingFish = nil
                         since = now
@@ -1994,7 +2018,7 @@ func run() async {
                         if let last = reelHistory.last, time - last.t <= 0.10 {
                             if latest?.time == reelObservationTime, reelObservationTime > lastFrameTime {
                                 lastFrameTime = reelObservationTime
-                                let (error, speed, brake) = predictReel(history: reelHistory, sent: sentInputs, now: time, physics: rodPhysics, barWidth: reelWidth ?? 0)
+                                let (error, speed, brake) = predictReel(history: reelHistory, sent: physicalInputs, now: time, physics: rodPhysics, barWidth: reelWidth ?? 0)
                                 dutyAccumulator += brake ?? reelDuty(error: error, barSpeed: speed, trim: reelTrim,
                                                                      barWidth: reelWidth ?? 0.2, hover: rodPhysics.hover)
                                 shouldHold = dutyAccumulator >= 0.5
