@@ -738,7 +738,12 @@ func castFills(_ image: CGImage) -> [CastMeter] {
                     } else {
                         // Longest such run: small white bits under the bar (the character) can also end on dark.
                         // The bottom outline is see-through too (~118 over bright sky), so "clearly darker" is enough.
-                        func edge(_ yy: Int) -> Bool { yy < h && { let (a, b, c) = rgb(x, yy); return max(a, b, c) < 125 }() }
+                        // Over very bright sky the outline vanishes into it; then the white fill itself ending in colour is the edge.
+                        func edge(_ yy: Int) -> Bool {
+                            guard yy < h else { return false }
+                            let (a, b, c) = rgb(x, yy), (pa, pb, pc) = rgb(x, r - 1)
+                            return max(a, b, c) < 125 || min(a, b, c) + 45 < min(pa, pb, pc)
+                        }
                         if runTop >= 0, r - runTop > bottom - fillTop, edge(r) || edge(r + 1) || edge(r + 2) { (fillTop, bottom) = (runTop, r) }
                         runTop = -1
                     }
@@ -746,11 +751,12 @@ func castFills(_ image: CGImage) -> [CastMeter] {
                 }
                 // The bar is ~21% of the window tall.
                 // Under ~6% is useless for timing and is what scenery slivers (green labels, weapon glow) produce.
-                guard bottom - fillTop >= max(3, (bottom - y) / 16), fillTop >= start, bottom - y >= image.height / 10 else { continue }
+                guard bottom - fillTop >= max(3, (bottom - y) / 16), fillTop >= start, bottom - y >= image.height / 18 else { continue }
                 // Above the fill is the empty track: mostly darker than the fill (see-through, with stray effects
                 // like smoke drifting over it). Scenery in between means this isn't the meter.
                 let trackRows = start..<fillTop
-                let trackish = trackRows.filter { let (r, g, b) = rgb(x, $0); return max(r, g, b) < 140 && !white(x, $0) }.count
+                // Over bright blue sky the empty track is still ~(78,107,155): dark in its weakest channel, not in its strongest.
+                let trackish = trackRows.filter { let (r, g, b) = rgb(x, $0); return (max(r, g, b) < 140 || min(r, g, b) < 100) && !white(x, $0) }.count
                 guard trackish * 10 >= trackRows.count * 7 else { continue }
                 // The fill is a narrow, straight vertical strip with the bar's outline on both sides, checked at three
                 // heights: white scenery is wider and glows (e.g. a weapon) run diagonally.
@@ -1487,6 +1493,16 @@ func run() async {
             if CommandLine.arguments.contains("-v") { print(String(format: "%@ w=%.2f %d frames inside %.1f%% exits %d", reel["clip"] as? String ?? "", w, n, 100 * Double(ok) / Double(max(1, n)), out)) }
         }
         print(String(format: "inside %.2f%% of %d frames, %d exits, %d of %d reels perfect", 100 * Double(inside) / Double(max(1, total)), total, exits, perfect, reels.count))
+        return
+    }
+    // --cast-clip <clip>: every cast-meter candidate the detector sees, per frame (stage, x, top y, bottom y, fill).
+    if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--cast-clip" {
+        guard let clip = ClipReader(path: CommandLine.arguments[2]) else { print("Could not read the clip."); exit(1) }
+        for (index, frame) in clip.frames.enumerated() where frame.rects.count > 1 {
+            guard let image = clip.image(index) else { continue }
+            let meters = castFills(image).map { String(format: "%d,%d-%d,%.3f", $0.x, $0.y, $0.bottom, $0.fill) }
+            print("\(index) \(String(format: "%.3f", frame.time - clip.frames[0].time)) \(frame.stage) \(meters.joined(separator: " "))")
+        }
         return
     }
     if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--record" {
