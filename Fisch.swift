@@ -354,7 +354,11 @@ func observeReel(_ image: CGImage, expectedBar: Double? = nil, expectedWidth: Do
             let middle = brightness(x, y)
             let outside = min(brightness(x, y - margin), brightness(x, y + margin))
             let top = brightness(x, y - rail), bottom = brightness(x, y + rail)
-            let darkRail = max(top, middle, bottom) + 16 < outside && middle < 100
+            // Over patterned floor one side of the rail can be as dark as the rail itself, so a very dark rail that
+            // clearly stands out from the other side counts too.
+            let darkRail = (max(top, middle, bottom) + 16 < outside && middle < 100)
+                || (max(brightness(x, y - dy(8)), middle, brightness(x, y + dy(8))) < 36
+                    && max(brightness(x, y - margin), brightness(x, y + margin)) >= middle + 40)
             let brightBar = min(top, middle, bottom) > outside + 30 && min(top, middle, bottom) >= 72
                 && max(top, middle, bottom) - min(top, middle, bottom) < 30
             barColumns[index] = brightBar
@@ -480,6 +484,78 @@ func observeReel(_ image: CGImage, expectedBar: Double? = nil, expectedWidth: Do
             let widthError = expectedWidth.map { abs(span - $0) } ?? 0
             guard movement <= motionTolerance, widthError <= max(0.035, (expectedWidth ?? span) * 0.18) else { continue }
             bars.append((centre, span, Double(solid) / Double(samples.count) * 9 - Double(swallowedEdge) * 3 + span * 2 - movement * 24 - widthError * 40))
+        }
+    }
+    // Music-rod skin: the bar is a near-black gradient box with a pale outline (darker than the rail, so the white-bar
+    // search above finds nothing) and the fish is a pure-white vertical line that sticks out above and below it.
+    if bars.isEmpty {
+        let tall = [y - dy(22), y + dy(22)]
+        let whites = ((left + probe)..<(right - probe)).filter { x in
+            func white(_ row: Int) -> Bool {
+                let i = row * bytesPerRow + x * 4
+                return min(pixels[i], pixels[i + 1], pixels[i + 2]) >= 225
+            }
+            return tall.allSatisfy(white) && rows.filter(white).count >= 3 && !boxes.contains(where: { $0.contains(x) })
+        }
+        let lines = whites.splitIntoRuns().filter { $0.count >= 2 && $0.count <= dy(12) }
+        let hint = expectedFish ?? 0.5
+        if let line = lines.min(by: { abs(position($0[$0.count / 2]) - hint) < abs(position($1[$1.count / 2]) - hint) }),
+           lines.count == 1 || expectedFish != nil {
+            let railLevel = (left..<right).map { brightness($0, y) }.sorted()
+            let rail = railLevel[railLevel.count / 2]
+            // The gradient fades from pale to black (passing through the rail's own level), so a column is "in the bar" when it
+            // is clearly paler or near-black.
+            func darkColumn(_ x: Int) -> Bool { rows.filter { brightness(x, $0) < 11 || brightness(x, $0) > rail + 25 }.count >= 4 }
+            // Outline: a pale 1-3 px edge with rail-dark ground just outside it, on most rows (the fish line is white and
+            // far wider, so skip it).
+            func outlineAt(_ x: Int) -> Bool {
+                guard x - probe * 2 >= 0 else { return false }
+                return rows.filter { brightness(x, $0) >= 40 && brightness(x, $0) < 225 && brightness(x - probe * 2, $0) < 30 }.count >= 4
+            }
+            var lefts = ((left + probe * 2)..<(right - probe * 2)).filter { x in outlineAt(x) && !((line.first! - 3)...(line.last! + 3)).contains(x) }
+            // Dim state (fish outside): no pale outline, just a near-black block against the rail's own level.
+            if lefts.isEmpty, let expectedWidth, let expectedBar {
+                let nearLeft = Double(left) + (expectedBar - expectedWidth / 2) * width
+                let dimStart = ((left + probe * 2)..<(right - probe * 4)).filter { x in
+                    rows.filter { brightness(x - probe, $0) + 6 >= rail && brightness(x + probe, $0) <= 11 }.count >= 4
+                        && (1...4).allSatisfy { k in rows.filter { brightness(x + dy(8) * k, $0) <= 13 }.count >= 3 }
+                        && !((line.first! - 3)...(line.last! + 3)).contains(x)
+                        && abs(Double(x) - nearLeft) <= width * motionTolerance // the black pole and scenery look alike
+                }
+                if let best = dimStart.min(by: { abs(Double($0) - nearLeft) < abs(Double($1) - nearLeft) }) { lefts = [best] }
+            }
+            // The fish line often sits on the bar's left edge and hides the outline: if the ground just left of it is plain
+            // rail and the bar's dark body continues to its right, the line's own edge marks the bar's left end.
+            if lefts.isEmpty, line.first! - 8 > left, !darkColumn(line.first! - 8), !darkColumn(line.first! - 12),
+               [dy(5), dy(9), dy(15), dy(40)].contains(where: { off in line.last! + off < right && (darkColumn(line.last! + off)
+                   || rows.filter { brightness(line.last! + off, $0) > rail + 12 }.count >= 3) }) {
+                lefts = [line.first!]
+            }
+            var bestBar: (centre: Double, span: Double)?
+            for l in lefts {
+                // Right edge: the dark interior (glyph aside) gives way to rail-level ground.
+                var x = l + dy(15)
+                var lastDark = l
+                while x < right - probe, x - l <= Int(width * 0.6) {
+                    if darkColumn(x) { lastDark = x } else if x - lastDark > dy(36) && !line.contains(x) && !(x - 1...x + 1).contains(where: { line.contains($0) }) { break }
+                    x += 1
+                }
+                // Once the bar's width is known, the pale left outline alone places the bar.
+                let span = expectedWidth ?? Double(lastDark - l) / width
+                guard span >= 0.07, span <= 0.4 else { continue }
+                let centre = position(l) + span / 2
+                if let expectedBar, abs(centre - expectedBar) > motionTolerance { continue }
+                // The bar's right half is near-black (its gradient or dim body); the glyph and the fish line are excluded.
+                let bodyStart = l + Int(span * width * 0.55), bodyEnd = l + Int(span * width) - 3
+                guard bodyEnd < right, bodyStart < bodyEnd else { continue }
+                let body = (bodyStart...bodyEnd).filter { x in !((line.first! - 2)...(line.last! + 2)).contains(x) && rows.filter { brightness(x, $0) < 200 }.count >= 4 }
+                guard body.count * 10 >= (bodyEnd - bodyStart + 1) * 5,
+                      body.filter({ x in rows.filter { brightness(x, $0) <= 14 }.count >= 4 }).count * 10 >= body.count * 7 else { continue }
+                if bestBar == nil { bestBar = (centre, span) } // leftmost outline: the note glyph inside the bar has edges too
+            }
+            if let bestBar {
+                return .reading((position(line[line.count / 2]), bestBar.centre, bestBar.span))
+            }
         }
     }
     guard let bar = bars.max(by: { $0.score < $1.score }),
