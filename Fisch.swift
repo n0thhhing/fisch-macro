@@ -1301,6 +1301,30 @@ func centreThumbnail(_ image: CGImage) -> PromptTemplate? {
     return drawn ? PromptTemplate(w: w, h: h, pixels: pixels) : nil
 }
 
+// Roblox's "Disconnected" dialog: a uniform dark-grey box (58,59,61) in the middle of the window with a white Reconnect button
+// at its lower right. Positions are fractions of the window, measured from a recorded disconnect.
+let reconnectButtonSpot = CGPoint(x: 0.554, y: 0.604)
+func disconnectDialogShowing(_ image: CGImage) -> Bool {
+    let (w, h) = (192, 128)
+    var pixels = [UInt8](repeating: 0, count: w * h * 4)
+    let drawn = pixels.withUnsafeMutableBytes { bytes -> Bool in
+        guard let ctx = CGContext(data: bytes.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return false }
+        ctx.interpolationQuality = .medium
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return true
+    }
+    guard drawn else { return false }
+    func rgb(_ fx: Double, _ fy: Double) -> (Int, Int, Int) {
+        let i = (min(h - 1, Int(fy * Double(h))) * w + min(w - 1, Int(fx * Double(w)))) * 4
+        return (Int(pixels[i]), Int(pixels[i + 1]), Int(pixels[i + 2]))
+    }
+    let spots: [(Double, Double)] = [(0.395, 0.40), (0.605, 0.40), (0.395, 0.48), (0.605, 0.48), (0.395, 0.56), (0.605, 0.56), (0.395, 0.63), (0.605, 0.63)]
+    let grey = spots.filter { let (r, g, b) = rgb($0.0, $0.1); return abs(r - 58) <= 8 && abs(g - 59) <= 8 && abs(b - 61) <= 8 }.count
+    let (r, g, b) = rgb(0.58, 0.604) // the white Reconnect button
+    return grey >= 7 && min(r, g, b) >= 240
+}
+
 func looksLikePrompt(_ image: CGImage, template: PromptTemplate) -> Bool {
     guard let now = centreThumbnail(image), now.pixels.count == template.pixels.count else { return false }
     let difference = zip(now.pixels, template.pixels).map { abs(Int($0) - Int($1)) }.reduce(0, +)
@@ -1458,14 +1482,21 @@ func internetReachable() async -> Bool {
 }
 
 // Joins Fisch through Roblox's deep link, waits for the game to load, walks the recorded route and equips the rod.
-func rejoinFisch(viaPrompt: Bool = false) async -> Bool {
-    if viaPrompt, hasRoute("rejoin") {
-        // The disconnect prompt is still up: click through it the way you did when recording (Reconnect, or Servers → a server).
+func rejoinFisch(viaPrompt: Bool = false, dialog: Bool = false) async -> Bool {
+    if viaPrompt, hasRoute("rejoin") || dialog {
+        // The disconnect prompt is still up: click through it the way you did when recording (Reconnect, or Servers → a server),
+        // or, with nothing recorded, just press Reconnect.
         bringRobloxForward()
         try? await Task.sleep(for: .seconds(2))
         guard let window = robloxWindow() else { return false }
-        print("Clicking through the disconnect prompt with the recorded steps.")
-        _ = await playRoute("rejoin", frame: window.frame)
+        if hasRoute("rejoin") {
+            print("Clicking through the disconnect prompt with the recorded steps.")
+            _ = await playRoute("rejoin", frame: window.frame)
+        } else {
+            print("Pressing Reconnect on the disconnect dialog.")
+            let f = window.frame
+            await click(at: CGPoint(x: f.minX + f.width * reconnectButtonSpot.x, y: f.minY + f.height * reconnectButtonSpot.y), pid: window.pid)
+        }
     } else {
         let open = Process()
         open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
@@ -1789,6 +1820,14 @@ func run() async {
         await recordRoute(name: CommandLine.arguments.count > 2 ? CommandLine.arguments[2] : "route")
         return
     }
+    // --check-dialog <image>...: does each window screenshot show the Disconnected dialog?
+    if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--check-dialog" {
+        for path in CommandLine.arguments.dropFirst(2) {
+            guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil), let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { continue }
+            print("\(path.split(separator: "/").last ?? "") \(disconnectDialogShowing(image))")
+        }
+        return
+    }
     if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--reconnect" {
         // Test the rejoin on demand: leaves the current game, rejoins Fisch, walks the route, equips the rod.
         print(await rejoinFisch(viaPrompt: CommandLine.arguments.contains("prompt")) ? "Rejoined." : "Could not rejoin.")
@@ -1994,7 +2033,7 @@ func run() async {
 
     // Rejoins Fisch through Roblox's deep link, waits for it to load, walks the recorded route to the fishing spot and
     // equips the rod. Returns false if Roblox never came back.
-    func reconnect(_ reason: String, viaPrompt: Bool) async -> Bool {
+    func reconnect(_ reason: String, viaPrompt: Bool, dialog: Bool = false) async -> Bool {
         print("Reconnecting (\(reason)): rejoining Fisch...")
         notify("Reconnecting: \(reason)")
         if held { if stage == "reel" { reelSpace(false, pid: targetPID) } else if let cast { mouse(false, at: cast, pid: targetPID) } }
@@ -2002,11 +2041,11 @@ func run() async {
         frames?.stop()
         frames = nil
         cast = nil
-        return await rejoinFisch(viaPrompt: viaPrompt)
+        return await rejoinFisch(viaPrompt: viaPrompt, dialog: dialog)
     }
 
     // Used where fishing would otherwise give up: a dropped connection looks exactly like "nothing works".
-    func giveUpOrReconnect(_ reason: String, promptPossible: Bool = true) async {
+    func giveUpOrReconnect(_ reason: String, promptPossible: Bool = true, dialog: Bool = false) async {
         if !(await internetReachable()) {
             print("No internet; waiting for it to come back before rejoining (up to 30 minutes).")
             var back = false
@@ -2027,10 +2066,10 @@ func run() async {
             CGImageDestinationFinalize(out)
         }
         // First try the recorded clicks through the prompt (if recorded), next time the deep link, and so on.
-        let viaPrompt = promptPossible && hasRoute("rejoin") && recentReconnects.count % 2 == 0
+        let viaPrompt = promptPossible && (hasRoute("rejoin") || dialog) && recentReconnects.count % 2 == 0
         recentReconnects.append(wallNow())
         reconnectCount += 1
-        if await reconnect(reason, viaPrompt: viaPrompt) {
+        if await reconnect(reason, viaPrompt: viaPrompt, dialog: dialog) {
             autoRestart = true
             autoTries = 0
             recentRestarts = []
@@ -2256,13 +2295,14 @@ func run() async {
         }
 
         // A disconnect prompt that just sits there: same picture of the middle of the window for a long time.
-        if cast != nil, !replaying, let template = promptTemplate, wallNow().timeIntervalSince(lastPromptCheck) > 3 {
+        if cast != nil, !replaying, wallNow().timeIntervalSince(lastPromptCheck) > 2 {
             lastPromptCheck = wallNow()
-            if let frame = try? frames?.latest(), hostTime() - frame.time < 0.5, looksLikePrompt(frame.image, template: template) {
+            if let frame = try? frames?.latest(), hostTime() - frame.time < 0.5,
+               disconnectDialogShowing(frame.image) || promptTemplate.map({ looksLikePrompt(frame.image, template: $0) }) == true {
                 promptSince = promptSince ?? wallNow()
-                if wallNow().timeIntervalSince(promptSince ?? wallNow()) > 20 {
+                if wallNow().timeIntervalSince(promptSince ?? wallNow()) > 12 {
                     promptSince = nil
-                    await giveUpOrReconnect("the disconnect prompt has been showing for 20 s")
+                    await giveUpOrReconnect("the disconnect dialog has been showing for 12 s", dialog: true)
                     continue
                 }
             } else {
