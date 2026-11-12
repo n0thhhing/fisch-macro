@@ -6,3 +6,4 @@ logs/
 route.json
 rejoin.json
 rejoin-template.json
+server.json

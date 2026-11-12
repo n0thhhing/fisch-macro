@@ -1278,6 +1278,20 @@ struct RouteEvent: Codable {
 
 let fischPlaceID = "16732694052" // Fisch, https://www.roblox.com/games/16732694052/Fisch
 let programDirectory = (Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])).resolvingSymlinksInPath().deletingLastPathComponent()
+// Your private server: saved by `./Fisch --set-server <private server link>`, used by every rejoin.
+struct PrivateServer: Codable { var placeID: String; var code: String }
+let serverURL = programDirectory.appendingPathComponent("server.json")
+func savedServer() -> PrivateServer? { (try? Data(contentsOf: serverURL)).flatMap { try? JSONDecoder().decode(PrivateServer.self, from: $0) } }
+func parseServer(_ text: String) -> PrivateServer? {
+    func first(_ pattern: String) -> String? {
+        guard let range = text.range(of: pattern, options: .regularExpression) else { return nil }
+        return text[range].components(separatedBy: CharacterSet.decimalDigits.inverted).last(where: { !$0.isEmpty })
+    }
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let code = first("(privateServerLinkCode|linkCode)=[0-9]+") ?? (trimmed.allSatisfy(\.isNumber) && !trimmed.isEmpty ? trimmed : nil) else { return nil }
+    return PrivateServer(placeID: first("/games/[0-9]+") ?? fischPlaceID, code: code)
+}
+
 func routeURL(_ name: String) -> URL { programDirectory.appendingPathComponent(name + ".json") }
 func hasRoute(_ name: String) -> Bool { FileManager.default.fileExists(atPath: routeURL(name).path) }
 
@@ -1500,7 +1514,12 @@ func rejoinFisch(viaPrompt: Bool = false, dialog: Bool = false) async -> Bool {
     } else {
         let open = Process()
         open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        open.arguments = ["roblox://placeId=\(fischPlaceID)"]
+        if let server = savedServer() {
+            print("Joining your private server.")
+            open.arguments = ["roblox://placeId=\(server.placeID)&linkCode=\(server.code)"]
+        } else {
+            open.arguments = ["roblox://placeId=\(fischPlaceID)"]
+        }
         try? open.run()
         var appeared = false
         for _ in 0..<60 { // up to 2 minutes for Roblox to start
@@ -1698,6 +1717,9 @@ func run() async {
                                    background: 0, railVisible: false, caps: true)
         precondition(observeReel(darkReel).reading.map { abs($0.barWidth - 0.355) < 0.03 } == true)
         let dimBar = reelFixture(width: 1710, height: 984, bar: 47..<300, fish: 610, background: 170, dim: true)
+        precondition(parseServer("https://www.roblox.com/games/16732694052/Fisch?privateServerLinkCode=12345678901234567890")?.code == "12345678901234567890")
+        precondition(parseServer("https://www.roblox.com/games/16732694052/Fisch?privateServerLinkCode=987")?.placeID == "16732694052")
+        precondition(parseServer("roblox://placeId=5&linkCode=42")?.code == "42" && parseServer("not a link") == nil)
         // A prompt that sits on screen is recognized by the middle of the window; other pictures are not.
         let promptShot = reelFixture(width: 1710, height: 984, bar: nil, fish: nil, background: 90, railVisible: false)
         if let template = centreThumbnail(promptShot) {
@@ -1826,6 +1848,15 @@ func run() async {
             guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil), let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { continue }
             print("\(path.split(separator: "/").last ?? "") \(disconnectDialogShowing(image))")
         }
+        return
+    }
+    if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--set-server" {
+        guard let server = parseServer(CommandLine.arguments.dropFirst(2).joined(separator: " ")), let data = try? JSONEncoder().encode(server) else {
+            print("That doesn't look like a private server link. Paste the whole link (it contains privateServerLinkCode=...).")
+            exit(1)
+        }
+        try? data.write(to: serverURL)
+        print("Saved. Rejoins will go to your private server (game \(server.placeID)).")
         return
     }
     if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--reconnect" {
