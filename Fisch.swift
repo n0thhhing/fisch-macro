@@ -2612,9 +2612,14 @@ func run() async {
                         meterTracks[i].readings.append((candidate.fill, frame.time))
                     }
                     meterTracks.append(contentsOf: candidates.map { ($0, [($0.fill, frame.time)]) })
-                    if meterLock == nil {
-                        meterLock = meterTracks.indices.filter { meterClimbs(meterTracks[$0].readings) }
-                            .max { meterTracks[$0].readings.count < meterTracks[$1].readings.count }
+                    // Jittering scenery can pass the climb test early; the real meter rises far more, so switch to it.
+                    func rise(_ i: Int) -> Double {
+                        let values = meterTracks[i].readings.map(\.value)
+                        return (values.max() ?? 0) - (values.min() ?? 0)
+                    }
+                    if let best = meterTracks.indices.filter({ meterClimbs(meterTracks[$0].readings) }).max(by: { rise($0) < rise($1) }),
+                       meterLock == nil || (best != meterLock && rise(best) >= rise(meterLock!) + 0.1) {
+                        meterLock = best
                     }
                 }
                 if let lock = meterLock, case let track = meterTracks[lock],
