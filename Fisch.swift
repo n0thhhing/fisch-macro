@@ -1279,7 +1279,7 @@ struct RouteEvent: Codable {
 let fischPlaceID = "16732694052" // Fisch, https://www.roblox.com/games/16732694052/Fisch
 let programDirectory = (Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])).resolvingSymlinksInPath().deletingLastPathComponent()
 // Your private server: saved by `./Fisch --set-server <private server link>`, used by every rejoin.
-struct PrivateServer: Codable { var placeID: String; var code: String }
+struct PrivateServer: Codable { var placeID: String; var code: String; var share = false } // share: a roblox.com/share?code=…&type=Server link
 let serverURL = programDirectory.appendingPathComponent("server.json")
 func savedServer() -> PrivateServer? { (try? Data(contentsOf: serverURL)).flatMap { try? JSONDecoder().decode(PrivateServer.self, from: $0) } }
 func parseServer(_ text: String) -> PrivateServer? {
@@ -1288,6 +1288,10 @@ func parseServer(_ text: String) -> PrivateServer? {
         return text[range].components(separatedBy: CharacterSet.decimalDigits.inverted).last(where: { !$0.isEmpty })
     }
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    // Newer links: https://www.roblox.com/share?code=<hex>&type=Server
+    if let range = text.range(of: "share\\?code=[0-9a-fA-F]+", options: .regularExpression), text.contains("type=Server") {
+        return PrivateServer(placeID: fischPlaceID, code: String(text[range].dropFirst("share?code=".count)), share: true)
+    }
     guard let code = first("(privateServerLinkCode|linkCode)=[0-9]+") ?? (trimmed.allSatisfy(\.isNumber) && !trimmed.isEmpty ? trimmed : nil) else { return nil }
     return PrivateServer(placeID: first("/games/[0-9]+") ?? fischPlaceID, code: code)
 }
@@ -1516,7 +1520,8 @@ func rejoinFisch(viaPrompt: Bool = false, dialog: Bool = false) async -> Bool {
         open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
         if let server = savedServer() {
             print("Joining your private server.")
-            open.arguments = ["roblox://placeId=\(server.placeID)&linkCode=\(server.code)"]
+            open.arguments = [server.share ? "roblox://navigation/share_links?code=\(server.code)&type=Server"
+                                           : "roblox://placeId=\(server.placeID)&linkCode=\(server.code)"]
         } else {
             open.arguments = ["roblox://placeId=\(fischPlaceID)"]
         }
@@ -1719,6 +1724,7 @@ func run() async {
         let dimBar = reelFixture(width: 1710, height: 984, bar: 47..<300, fish: 610, background: 170, dim: true)
         precondition(parseServer("https://www.roblox.com/games/16732694052/Fisch?privateServerLinkCode=12345678901234567890")?.code == "12345678901234567890")
         precondition(parseServer("https://www.roblox.com/games/16732694052/Fisch?privateServerLinkCode=987")?.placeID == "16732694052")
+        precondition(parseServer("https://www.roblox.com/share?code=ba284e76d460c84486545ff2a0344c45&type=Server")?.share == true)
         precondition(parseServer("roblox://placeId=5&linkCode=42")?.code == "42" && parseServer("not a link") == nil)
         // A prompt that sits on screen is recognized by the middle of the window; other pictures are not.
         let promptShot = reelFixture(width: 1710, height: 984, bar: nil, fish: nil, background: 90, railVisible: false)
