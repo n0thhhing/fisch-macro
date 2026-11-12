@@ -602,6 +602,223 @@ func saveDebug(_ image: CGImage, _ name: String) {
     }
 }
 
+// MARK: - Clock, recording and replay
+
+// Replay runs the same loop on recorded frames with a virtual clock and sends no input.
+nonisolated(unsafe) var replayClock: Double?
+func hostTime() -> Double { replayClock ?? CACurrentMediaTime() }
+func wallNow() -> Date { replayClock.map { Date(timeIntervalSinceReferenceDate: $0) } ?? Date() }
+func replayInput(_ what: String) { print(String(format: "  %.3f INPUT %@", replayClock ?? 0, what)) }
+
+protocol FrameSource {
+    func latest() throws -> (image: CGImage, time: Double)?
+    func stop()
+}
+extension FrameStream: FrameSource {}
+
+// The parts of the window the reel and cast detectors read, as fractions of its size.
+func reelRegion(_ w: Int, _ h: Int) -> CGRect {
+    CGRect(x: Int(Double(w) * 0.27), y: Int(Double(h) * 0.77), width: Int(Double(w) * 0.46), height: Int(Double(h) * 0.13))
+}
+func castRegion(_ w: Int, _ h: Int) -> CGRect {
+    CGRect(x: Int(Double(w) * 0.33), y: Int(Double(h) * 0.26), width: Int(Double(w) * 0.44), height: Int(Double(h) * 0.61))
+}
+
+// Opt-in clip recorder (FISCH_RECORD=<folder>, or --record). Every frame the loop decides on is stored once, cropped
+// to the detector regions and LZ4-compressed on a background queue, with its capture time, the stage and the inputs
+// sent. Format: one JSON line per record; a frame's line is followed by its compressed crops.
+final class ClipWriter: @unchecked Sendable {
+    private let handle: FileHandle
+    private let queue = DispatchQueue(label: "fisch.record", qos: .utility)
+    private let lock = NSLock()
+    private var pending = 0
+    private var lastFrame = 0.0
+    private(set) var dropped = 0
+    private var wroteHeader = false
+    let path: String
+
+    init?(folder: String) {
+        try? FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        let stamp = DateFormatter()
+        stamp.dateFormat = "yyyyMMdd-HHmmss"
+        path = folder + "/clip-" + stamp.string(from: Date()) + ".fclip"
+        guard FileManager.default.createFile(atPath: path, contents: nil), let handle = FileHandle(forWritingAtPath: path) else { return nil }
+        self.handle = handle
+    }
+
+    private func line(_ object: [String: Any]) -> Data {
+        var data = (try? JSONSerialization.data(withJSONObject: object)) ?? Data()
+        data.append(10)
+        return data
+    }
+
+    func event(_ text: String, time: Double) {
+        let data = line(["k": "e", "t": time, "s": text])
+        queue.async { self.handle.write(data) }
+    }
+
+    // `age` = how old the frame was when the loop first read it; replay shows it to the loop that much later.
+    func frame(_ image: CGImage, time: Double, stage: String, age: Double, rects: [CGRect]) {
+        guard time > lastFrame, let source = image.dataProvider?.data, let base = CFDataGetBytePtr(source) else { return }
+        lastFrame = time
+        let backlog = lock.withLock { pending }
+        guard backlog < 240 else { dropped += 1; return } // the disk can't keep up: lose frames, never stall the loop
+        let (w, h, rowBytes) = (image.width, image.height, image.bytesPerRow)
+        var crops: [(CGRect, Data)] = []
+        for rect in rects {
+            let r = rect.intersection(CGRect(x: 0, y: 0, width: w, height: h)).integral
+            var data = Data(capacity: Int(r.width) * Int(r.height) * 4)
+            for y in Int(r.minY)..<Int(r.maxY) { data.append(base + y * rowBytes + Int(r.minX) * 4, count: Int(r.width) * 4) }
+            crops.append((r, data))
+        }
+        var header: [String: Any]?
+        if !wroteHeader {
+            wroteHeader = true
+            header = ["k": "h", "w": w, "h": h, "info": image.bitmapInfo.rawValue,
+                      "icc": (image.colorSpace?.copyICCData() as Data?)?.base64EncodedString() ?? ""]
+        }
+        lock.withLock { pending += 1 }
+        queue.async {
+            if let header { self.handle.write(self.line(header)) }
+            let packed = crops.compactMap { rect, data in (try? (data as NSData).compressed(using: .lz4)).map { (rect, $0 as Data) } }
+            self.handle.write(self.line(["k": "f", "t": time, "stage": stage, "age": age,
+                                         "rects": packed.map { [Int($0.0.minX), Int($0.0.minY), Int($0.0.width), Int($0.0.height), $0.1.count] }]))
+            for (_, data) in packed { self.handle.write(data) }
+            self.lock.withLock { self.pending -= 1 }
+        }
+    }
+
+    func finish() { queue.sync { try? self.handle.close() } }
+}
+
+nonisolated(unsafe) var clipWriter: ClipWriter?
+func recordEvent(_ text: String) { clipWriter?.event(text, time: CACurrentMediaTime()) }
+
+// A recorded clip, read back frame by frame. Crops are pasted onto a black window-sized canvas so the detectors
+// see them at their original coordinates.
+final class ClipReader: FrameSource {
+    struct Frame { let time: Double; let stage: String; let age: Double; let rects: [(CGRect, Range<Int>)] }
+    let data: Data
+    var frames: [Frame] = []
+    var events: [(time: Double, text: String)] = []
+    var (width, height) = (0, 0)
+    private var info: UInt32 = 0
+    private var space = CGColorSpace(name: CGColorSpace.sRGB)!
+    private var cache: (index: Int, image: CGImage)?
+    private var shown = -1
+
+    init?(path: String) {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .alwaysMapped) else { return nil }
+        self.data = data
+        var at = data.startIndex
+        while at < data.endIndex, let end = data[at...].firstIndex(of: 10) {
+            guard let object = try? JSONSerialization.jsonObject(with: data[at..<end]) as? [String: Any], let kind = object["k"] as? String else { break }
+            at = end + 1
+            switch kind {
+            case "h":
+                (width, height) = (object["w"] as? Int ?? 0, object["h"] as? Int ?? 0)
+                info = (object["info"] as? NSNumber)?.uint32Value ?? 0
+                if let icc = (object["icc"] as? String).flatMap({ Data(base64Encoded: $0) }), let named = CGColorSpace(iccData: icc as CFData) { space = named }
+            case "e":
+                events.append((object["t"] as? Double ?? 0, object["s"] as? String ?? ""))
+            default:
+                var rects: [(CGRect, Range<Int>)] = []
+                for r in object["rects"] as? [[Int]] ?? [] where r.count == 5 {
+                    rects.append((CGRect(x: r[0], y: r[1], width: r[2], height: r[3]), at..<(at + r[4])))
+                    at += r[4]
+                }
+                frames.append(Frame(time: object["t"] as? Double ?? 0, stage: object["stage"] as? String ?? "", age: object["age"] as? Double ?? 0.02, rects: rects))
+            }
+        }
+        guard width > 0, !frames.isEmpty else { return nil }
+    }
+
+    func image(_ index: Int) -> CGImage? {
+        if let cache, cache.index == index { return cache.image }
+        var canvas = Data(count: width * height * 4)
+        for (rect, range) in frames[index].rects {
+            guard let raw = try? (data.subdata(in: range) as NSData).decompressed(using: .lz4) as Data else { return nil }
+            let (x, y, w, h) = (Int(rect.minX), Int(rect.minY), Int(rect.width), Int(rect.height))
+            guard raw.count == w * h * 4 else { return nil }
+            for row in 0..<h { canvas.replaceSubrange(((y + row) * width + x) * 4..<((y + row) * width + x + w) * 4, with: raw[(row * w * 4)..<((row + 1) * w * 4)]) }
+        }
+        guard let provider = CGDataProvider(data: canvas as CFData),
+              let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4, space: space,
+                                  bitmapInfo: CGBitmapInfo(rawValue: info), provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent) else { return nil }
+        cache = (index, image)
+        return image
+    }
+
+    // The newest frame the live loop would have had at the virtual time.
+    func latest() throws -> (image: CGImage, time: Double)? {
+        guard let clock = replayClock else { return nil }
+        while shown + 1 < frames.count, frames[shown + 1].time + frames[shown + 1].age <= clock { shown += 1 }
+        guard shown >= 0, let image = image(shown) else { return nil }
+        return (image, frames[shown].time)
+    }
+    func stop() {}
+    // Shake buttons the live run saw on this frame (the full window isn't recorded): "shake x y selected".
+    func shake(at time: Double) -> (point: CGPoint, selected: Bool)? {
+        events.first { abs($0.time - time) < 1e-6 && $0.text.hasPrefix("shake ") }.flatMap { event in
+            let parts = event.text.split(separator: " ")
+            guard parts.count == 4, let x = Double(parts[1]), let y = Double(parts[2]) else { return nil }
+            return (CGPoint(x: x, y: y), parts[3] == "1")
+        }
+    }
+}
+nonisolated(unsafe) var clipReader: ClipReader?
+
+// The shake button on this frame and whether UI navigation has it selected. Replay takes it from the recording.
+func seeShake(_ frame: (image: CGImage, time: Double)) -> (point: CGPoint, selected: Bool)? {
+    if let clip = clipReader { return clip.shake(at: frame.time) }
+    guard let point = shakeButton(frame.image) else { return nil }
+    let selected = shakeSelected(frame.image, at: point)
+    clipWriter?.event("shake \(Int(point.x)) \(Int(point.y)) \(selected ? 1 : 0)", time: frame.time)
+    return (point, selected)
+}
+
+// Roblox's game window, without bringing it to the front.
+func robloxWindow() -> (pid: pid_t, id: CGWindowID, frame: CGRect)? {
+    guard let roblox = NSRunningApplication.runningApplications(withBundleIdentifier: "com.roblox.RobloxPlayer").first,
+          let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]],
+          let window = windows.first(where: { $0[kCGWindowOwnerPID as String] as? pid_t == roblox.processIdentifier && $0[kCGWindowLayer as String] as? Int == 0 }),
+          let bounds = window[kCGWindowBounds as String] as? NSDictionary, let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+          let id = window[kCGWindowNumber as String] as? CGWindowID else { return nil }
+    return (roblox.processIdentifier, id, frame)
+}
+
+// --record <folder> [seconds]: watch the Roblox window and record a clip without sending any input (for example
+// while playing by hand or while another copy of the macro runs).
+@MainActor
+func recordOnly(folder: String, seconds: Double) async {
+    guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else { print("Missing Screen Recording permission."); return }
+    guard let window = robloxWindow(), let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true),
+          let game = content.windows.first(where: { $0.windowID == window.id }) else { print("Roblox window not found."); return }
+    let config = SCStreamConfiguration()
+    config.showsCursor = false
+    config.pixelFormat = kCVPixelFormatType_32BGRA
+    config.minimumFrameInterval = CMTime(value: 1, timescale: 60)
+    config.queueDepth = 5
+    (config.width, config.height) = (Int(window.frame.width), Int(window.frame.height))
+    guard let stream = try? FrameStream(filter: SCContentFilter(desktopIndependentWindow: game), config: config), (try? await stream.start()) != nil,
+          let writer = ClipWriter(folder: folder) else { print("Could not start the recording."); return }
+    print("Recording \(Int(seconds)) s to \(writer.path) ...")
+    let start = CACurrentMediaTime()
+    var (count, last) = (0, 0.0)
+    while CACurrentMediaTime() - start < seconds {
+        if let frame = try? stream.latest(), frame.time > last {
+            last = frame.time
+            count += 1
+            writer.frame(frame.image, time: frame.time, stage: "", age: CACurrentMediaTime() - frame.time,
+                         rects: [reelRegion(frame.image.width, frame.image.height), castRegion(frame.image.width, frame.image.height)])
+        }
+        try? await Task.sleep(for: .milliseconds(4))
+    }
+    stream.stop()
+    writer.finish()
+    print("Recorded \(count) frames (\(writer.dropped) dropped).")
+}
+
 // MARK: - Mouse input
 
 // Clicks must land on Roblox: always-on-top overlays (e.g. a floating chat window) would take focus and stop the macro.
@@ -655,6 +872,8 @@ func shakeSelected(_ image: CGImage, at centre: CGPoint) -> Bool {
 }
 
 func pressKey(_ code: CGKeyCode, pid: pid_t) {
+    if replayClock != nil { replayInput("key \(code)"); return }
+    recordEvent("key \(code)")
     lastInputTime = Date()
     guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
     for down in [true, false] {
@@ -664,6 +883,8 @@ func pressKey(_ code: CGKeyCode, pid: pid_t) {
 }
 
 func click(at point: CGPoint, pid: pid_t, direct: Bool = false) async {
+    if replayClock != nil { replayInput("click \(Int(point.x)) \(Int(point.y))"); return }
+    recordEvent("click \(Int(point.x)) \(Int(point.y))")
     lastInputTime = Date()
     guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
     // Roblox reads input once per game frame, so move, press and release on separate frames.
@@ -717,6 +938,8 @@ func startAntiIdle() {
 nonisolated(unsafe) var antiIdleTimer: DispatchSourceTimer?
 
 func mouse(_ down: Bool, at point: CGPoint, pid: pid_t) {
+    if replayClock != nil { replayInput(down ? "mouse down" : "mouse up"); return }
+    recordEvent(down ? "mouse down" : "mouse up")
     lastInputTime = Date()
     let event = CGEvent(mouseEventSource: nil, mouseType: down ? .leftMouseDown : .leftMouseUp,
             mouseCursorPosition: point, mouseButton: .left)
@@ -798,6 +1021,28 @@ func run() async {
         print("Steering checks passed.")
         return
     }
+    // --clip-export <clip> <folder> [every]: write the recorded crops as PNGs for inspection.
+    if CommandLine.arguments.count >= 4, CommandLine.arguments[1] == "--clip-export" {
+        guard let clip = ClipReader(path: CommandLine.arguments[2]) else { print("Could not read the clip."); exit(1) }
+        let (folder, every) = (CommandLine.arguments[3], CommandLine.arguments.count > 4 ? Int(CommandLine.arguments[4]) ?? 1 : 1)
+        try? FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        for index in stride(from: 0, to: clip.frames.count, by: max(1, every)) {
+            guard let image = clip.image(index) else { continue }
+            for (n, (rect, _)) in clip.frames[index].rects.enumerated() {
+                let name = String(format: "%@/%05d_%@_%@.png", folder, index, n == 0 ? "reel" : "cast", clip.frames[index].stage)
+                guard let crop = image.cropping(to: rect),
+                      let out = CGImageDestinationCreateWithURL(URL(fileURLWithPath: name) as CFURL, "public.png" as CFString, 1, nil) else { continue }
+                CGImageDestinationAddImage(out, crop, nil)
+                CGImageDestinationFinalize(out)
+            }
+        }
+        print("Exported \(clip.frames.count) frames; first at t=\(clip.frames[0].time).")
+        return
+    }
+    if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--record" {
+        await recordOnly(folder: CommandLine.arguments[2], seconds: CommandLine.arguments.count > 3 ? Double(CommandLine.arguments[3]) ?? 60 : 60)
+        return
+    }
     if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--check-reel-image" {
         let url = URL(fileURLWithPath: CommandLine.arguments[2])
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
@@ -839,27 +1084,36 @@ func run() async {
         print("Shake button at \(Int(button.x)), \(Int(button.y)).")
         return
     }
-    let screenAllowed = CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess()
-    let accessibilityAllowed = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+    let replaying = CommandLine.arguments.count >= 3 && CommandLine.arguments[1] == "--replay"
+    if replaying {
+        guard let clip = ClipReader(path: CommandLine.arguments[2]) else { print("Could not read the clip."); exit(1) }
+        clipReader = clip
+        replayClock = clip.frames[0].time
+        print("Replaying \(clip.frames.count) frames (\(String(format: "%.1f", clip.frames.last!.time - clip.frames[0].time)) s), \(clip.width)x\(clip.height). No input is sent.")
+    }
+    let screenAllowed = replaying || CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess()
+    let accessibilityAllowed = replaying || AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
     if !screenAllowed { print("Missing Screen Recording permission.") }
     if !accessibilityAllowed { print("Missing Accessibility permission.") }
     // The = toggle reads the keyboard; without this, switching away from Roblox still stops it.
-    if !(CGPreflightListenEventAccess() || CGRequestListenEventAccess()) {
+    if !replaying && !(CGPreflightListenEventAccess() || CGRequestListenEventAccess()) {
         print("The = toggle needs Input Monitoring permission (System Settings → Privacy & Security).")
     }
     guard screenAllowed && accessibilityAllowed else {
         print("Enable the missing permission in System Settings → Privacy & Security, then quit and reopen the terminal app.")
         return
     }
-    startAntiIdle()
+    if !replaying { startAntiIdle() }
 
     let robloxID = "com.roblox.RobloxPlayer"
-    var cast: CGPoint?
+    var cast: CGPoint? = replaying ? CGPoint(x: 100, y: 100) : nil
     var targetPID: pid_t = 0
     var terminalInput = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
     var idlePrompted = false
     var escWasDown = false
-    var frames: FrameStream?
+    var frames: FrameSource? = clipReader
+    var shownStage = ""
+    var frameAges: [Double] = []   // how old the frame was at each reel decision
     let capture = SCStreamConfiguration()
     capture.showsCursor = false
     capture.pixelFormat = kCVPixelFormatType_32BGRA
@@ -980,12 +1234,16 @@ func run() async {
             // shortcut: covering windows are checked once at start; restart if you move windows over Roblox.
             (cast, covers) = uncoveredPoint(in: frame, pid: roblox.processIdentifier)
             stage = "cast"
-            since = Date()
-            castRetryUntil = Date() + 5
+            since = wallNow()
+            castRetryUntil = wallNow() + 5
+            if clipWriter == nil, let folder = ProcessInfo.processInfo.environment["FISCH_RECORD"] {
+                clipWriter = ClipWriter(folder: folder)
+                if let clipWriter { print("Recording to \(clipWriter.path)") }
+            }
             print("Fishing started with automatic cast timing. Press = again (or switch away from Roblox) to stop.")
         }
 
-        if let point = cast {
+        if let point = cast, !replaying {
             let closed = NSWorkspace.shared.frontmostApplication?.processIdentifier != targetPID
             // React to a new press only: the press that started fishing may still be held down.
             let escNow = CGEventSource.keyState(.combinedSessionState, key: 24) // kVK_ANSI_Equal (=)
@@ -998,6 +1256,11 @@ func run() async {
                 cast = nil
                 frames?.stop()
                 frames = nil
+                clipWriter?.finish()
+                if let clipWriter { print("Clip saved: \(clipWriter.path) (\(clipWriter.dropped) frames dropped)") }
+                clipWriter = nil
+                let ages = frameAges.sorted()
+                if debugDir != nil, !ages.isEmpty { print(String(format: "Reel decisions: %d, frame age median %.0f ms, p95 %.0f ms.", ages.count, ages[ages.count / 2] * 1000, ages[ages.count * 95 / 100] * 1000)) }
                 print("Fishing stopped (\(escape ? "=" : closed ? "Roblox lost focus to \(NSWorkspace.shared.frontmostApplication?.localizedName ?? "?")" : "Terminal input")).")
                 escWasDown = escNow // the same press must not start it again; wait for the key to come up
                 if typed {
@@ -1008,7 +1271,14 @@ func run() async {
         }
 
         if let point = cast, let reader = frames {
-            let now = Date()
+            let now = wallNow()
+            if let writer = clipWriter, let frame = try? reader.latest() {
+                let (w, h) = (frame.image.width, frame.image.height)
+                // The cast region is only needed (and only stored) around casts and when the reel reading is lost.
+                let casting = stage != "bite" && stage != "reel" || releaseHost > 0 || (stage == "reel" && now.timeIntervalSince(lastSeen) > 0.1)
+                writer.frame(frame.image, time: frame.time, stage: stage, age: CACurrentMediaTime() - frame.time,
+                             rects: casting ? [reelRegion(w, h), castRegion(w, h)] : [reelRegion(w, h)])
+            }
             switch stage {
             case "cast":
                 // Look before casting: a reel can already be running (macro restarted mid-catch).
@@ -1036,19 +1306,19 @@ func run() async {
                 debugHold = 0
                 mouse(true, at: point, pid: targetPID)
                 held = true
-                pressTime = CACurrentMediaTime()
+                pressTime = hostTime()
                 chargeStart = pressTime // a fresh press starts the charge
                 since = now
                 stage = "casting"
             case "casting":
                 // A shake button means the line is already out (the cast went through without a readable meter):
                 // stop waiting for a meter and go click it. Checked every 0.25 s; the detector is too slow per frame.
-                if now.timeIntervalSince(lastShakeCheck) >= 0.25, let frame = try? reader.latest(), shakeButton(frame.image) != nil {
+                if now.timeIntervalSince(lastShakeCheck) >= 0.25, let frame = try? reader.latest(), seeShake(frame) != nil {
                     lastShakeCheck = now
                     print("Shake showing; the line is out.")
                     if held { mouse(false, at: point, pid: targetPID) }
                     held = false
-                    since = Date()
+                    since = wallNow()
                     stage = "bite"
                     reelStartFrames = 0
                     navToggles = 0
@@ -1112,24 +1382,24 @@ func run() async {
                     let rate = smooth ? slope(fills.suffix(4).map { ($0.time, $0.value) }) : 0
                     ready = fill + rate * releaseLag >= castTarget + 0.015 || (!smooth && fill >= castTarget) || falling
                 }
-                let waited = Date().timeIntervalSince(since)
+                let waited = wallNow().timeIntervalSince(since)
                 // The meter fills in about the same time every cast with a given rod, so once a few visible casts
                 // have taught that time, a hidden meter (a bright caught fish shown right over it) is timed by clock.
                 let sortedFills = fillTimes.sorted()
                 let learned = sortedFills.count >= 2 ? sortedFills[sortedFills.count / 2] : nil
-                if !sawCastMeter, let learned, CACurrentMediaTime() - chargeStart >= learned - releaseLag {
+                if !sawCastMeter, let learned, hostTime() - chargeStart >= learned - releaseLag {
                     print(String(format: "Released on learned timing (%.2f s; meter hidden).", learned))
                     untimedCast = true
-                } else if !sawCastMeter && learned == nil && waited >= 0.6 && Date() < castRetryUntil {
+                } else if !sawCastMeter && learned == nil && waited >= 0.6 && wallNow() < castRetryUntil {
                     // Click likely landed during the catch animation; let go and try again shortly.
                     mouse(false, at: point, pid: targetPID)
                     held = false
                     stage = "settle"
-                    since = Date()
+                    since = wallNow()
                     break
                 }
                 // Slow rods can take over a second to fill, so once the meter is seen only give up if it vanishes.
-                let meterLost = sawCastMeter && CACurrentMediaTime() - (fills.last?.time ?? 0) > 0.4
+                let meterLost = sawCastMeter && hostTime() - (fills.last?.time ?? 0) > 0.4
                 guard untimedCast || ready || meterLost || waited >= (sawCastMeter ? 4 : (learned == nil ? 0.8 : 2.5)) else { break }
                 if untimedCast {
                     // already reported above
@@ -1152,11 +1422,11 @@ func run() async {
                 }
                 mouse(false, at: point, pid: targetPID)
                 held = false
-                releaseHost = CACurrentMediaTime()
+                releaseHost = hostTime()
                 releaseFill = fills.last?.value ?? 0
                 releaseRate = fills.count >= 4 ? slope(fills.suffix(4).map { ($0.time, $0.value) }) : 0
                 landing = []
-                since = Date()
+                since = wallNow()
                 stage = "bite"
                 reelStartFrames = 0
                 navToggles = 0
@@ -1168,7 +1438,7 @@ func run() async {
                 // After letting go the meter freezes where the game registered the release. Reading that tells us
                 // the real input lag; learn it from casts that missed the top (a hit on the top hides the exact lag).
                 if releaseHost > 0, let frame = try? reader.latest(), frame.time > (landing.last?.time ?? 0) {
-                    if CACurrentMediaTime() - releaseHost > 0.5 {
+                    if hostTime() - releaseHost > 0.5 {
                         releaseHost = 0
                     } else if let spot = meterSpot,
                               let value = castFills(frame.image).first(where: { abs($0.x - spot.x) <= 12 && abs($0.y - spot.y) <= 120 })?.fill {
@@ -1227,7 +1497,9 @@ func run() async {
                             // Keep stationary samples so a stopped fish no longer extrapolates its old speed.
                             reelHistory.append((frame.time, bar, fish))
                             reelHistory.removeAll { frame.time - $0.t > 0.1 }
-                            let hostNow = CACurrentMediaTime()
+                            let hostNow = hostTime()
+                            frameAges.append(hostNow - frame.time)
+                            if frameAges.count > 20000 { frameAges.removeFirst(10000) }
                             // Learn this rod's physics from the last 3 s, refreshed twice a second; the rod is kept
                             // between reels so later reels start from what was learned.
                             if barLog.last?.bar != bar { barLog.append((frame.time, bar)) }
@@ -1281,7 +1553,7 @@ func run() async {
                         meterTracks = []
                         meterSpot = nil
                         debugHold = 0
-                        pressTime = CACurrentMediaTime()
+                        pressTime = hostTime()
                         // The button was already down when the fish was caught, so the game started charging at the catch:
                         // the last frame the reel was still on screen, ~0.1 s before we noticed it was gone.
                         chargeStart = lastFrameTime > 0 ? min(pressTime, lastFrameTime) : pressTime
@@ -1289,7 +1561,8 @@ func run() async {
                         castRetryUntil = now + 5
                         stage = "casting"
                     } else if stage == "bite", let frame = try reader.latest(), frame.time > lastShakeTime,
-                              let button = shakeButton(frame.image) {
+                              let shake = seeShake(frame) {
+                        let button = shake.point
                         // Click only a button seen in the same place on two frames: glare and scenery can pass for
                         // one for a single frame.
                         guard let prev = shakeCandidate, frame.time > prev.t, frame.time - prev.t <= 0.25,
@@ -1301,13 +1574,13 @@ func run() async {
                         // Prefer Roblox UI navigation: Enter presses the selected shake, so background and covering
                         // windows don't matter. Enter is only sent while the shake shows the selection ring, so it
                         // can never press another button (like the menu). If navigation won't select it, click.
-                        if shakeSelected(frame.image, at: button) {
+                        if shake.selected {
                             if now.timeIntervalSince(lastEnter) >= 0.12 {
                                 pressKey(36, pid: targetPID) // Return
                                 lastEnter = now
                                 print("Shake pressed with Enter at \(Int(button.x)), \(Int(button.y)).")
                                 castActivity = true
-                                lastShakeTime = CACurrentMediaTime()
+                                lastShakeTime = hostTime()
                             }
                             break
                         }
@@ -1342,7 +1615,7 @@ func run() async {
                             lastShakeClick = (button.x, button.y, now)
                         }
                         // Ignore frames captured before this click so a fading button isn't clicked twice.
-                        lastShakeTime = CACurrentMediaTime()
+                        lastShakeTime = hostTime()
                     } else if stage == "bite" && untimedCast && !castActivity && now.timeIntervalSince(since) > 3.5 {
                         // An untimed cast may not have thrown at all (often the case right after a catch): shakes
                         // follow a real throw within ~2 s, so nothing (no shake, no reel) after 3.5 s means cast again.
@@ -1373,11 +1646,26 @@ func run() async {
                 break
             }
         }
-        if let heartbeatPath, Date().timeIntervalSince(lastHeartbeat) >= 5 {
+        if let heartbeatPath, wallNow().timeIntervalSince(lastHeartbeat) >= 5 {
             try? stage.write(toFile: heartbeatPath, atomically: true, encoding: .utf8)
-            lastHeartbeat = Date()
+            lastHeartbeat = wallNow()
         }
-        try? await Task.sleep(for: .milliseconds(10))
+        if stage != shownStage {
+            if replaying || debugDir != nil { print(String(format: "  %.3f stage %@ -> %@", hostTime(), shownStage, stage)) }
+            recordEvent("stage \(stage)")
+            shownStage = stage
+        }
+        if let clip = clipReader, let clock = replayClock {
+            replayClock = clock + 0.010
+            if clock > clip.frames.last!.time + 0.5 {
+                let ages = frameAges.sorted()
+                if !ages.isEmpty { print(String(format: "Reel decisions: %d, frame age median %.0f ms, p95 %.0f ms.", ages.count, ages[ages.count / 2] * 1000, ages[ages.count * 95 / 100] * 1000)) }
+                print("Replay finished.")
+                return
+            }
+        } else {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
     }
 }
 
