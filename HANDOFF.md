@@ -154,3 +154,37 @@ Final: rebuild `Fisch`, check `./Start.command` launches it, `--self-test` passe
 - Live tests: use the user's open Roblox only if told; tell them to keep hands off; keep runs short; don't leave a macro running.
 - BSD `sed` mangles multi-line inserts: use python for edits. Swift: avoid exclusivity violations on `sentInputs`.
 - Anti-idle (mouse nudge + jump after 240 s of no input) and the `=` toggle already exist; don't remove them.
+
+## Known issue: shake detection (workaround: `./Start.command --no-shakes`)
+
+**Symptom.** After a reconnect the recorded route ends at a spot facing a big grassy hill. The shake detector (`shakeButton`,
+Fisch.swift) then reports a "shake" on nearly every frame at a different place in the bottom right (x 1220-1500, y 740-890 of
+a 1710x983 window), always with `selected = 0`. In the `casting` stage that one sighting ended the cast before it started
+("Shake showing; the line is out", stage -> bite), so the macro sat in `bite` waiting for a fish that was never cast for, and
+the stall/recovery logic took minutes to react. Found from `recordings/clip-20261112-033111.fclip` (frames from idx 3523, t=169 s;
+the clip only stores the reel and cast crops, so the false spot itself isn't in it: reproduce with a window screenshot of that
+spot and `./Fisch --check-shake-image shot.png`, which did report "Shake button at 1579, 645" on the live grass).
+
+**Why.** Dense high-frequency texture (green blades with black gaps) satisfies every per-pixel test: light pixel with a darker
+pixel just outside, at a consistent radius in >= 18 of 24 directions, "round", a darker interior, and >= 4% light pixels in the
+text band. Noise this dense passes all of them, and the same thing happens (rarely) elsewhere, e.g. chat text over a purple
+background and the weather icons beside the Level counter (the latter two are already excluded or handled).
+
+**What to fix (not done properly yet).**
+1. A stronger ring test: sample the ring at its fitted radius at ~96 points and require a *continuous* thin bright arc (>= 85%),
+   with a dark rim just outside it for the same points. Texture gives scattered fragments, a real ring is continuous.
+2. Check the SHAKE lettering, e.g. against a small template of the word (mask of bright strokes in the middle band), instead of
+   "4% of the band is light".
+3. Reject candidates whose surroundings (annulus 1.4x-2x the ring radius) are textured: count light/dark transitions around
+   that circle; scenery is smooth, grass is not. Be careful: real shakes also appear over textured ground, so judge on the ring
+   and the lettering first and use texture only as a tie-breaker.
+4. Collect real examples: run with `FISCH_DEBUG=<folder>` (saves a PNG at every shake click, `shake<cast>_<x>_<y>.png`) and
+   build a small set of real shakes and false ones to tune against with `--check-shake-image` / `--check-shake-selected`.
+
+**Already done as a partial mitigation (live test inconclusive, test was interrupted).** A sighting must now be confirmed in the
+same place (<= 12 px) on two checks 0.25 s apart in the `casting` stage and on three consecutive frames in the `bite` stage.
+Random texture almost never repeats a position, so this should stop false "line is out" and false clicks, but it has not been
+verified live at the grassy spot.
+
+**Workaround.** `./Start.command --no-shakes` (or `./Fisch --no-shakes`) skips shake detection entirely: the line is cast and the
+reel is waited for. This works because the fish can still be hooked without pressing the shake buttons (slower, per the user).

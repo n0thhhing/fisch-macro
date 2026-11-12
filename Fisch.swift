@@ -1614,6 +1614,10 @@ func rejoinFisch(viaPrompt: Bool = false, dialog: Bool = false) async -> Bool {
 
 // Built to keep running for hours: the Mac is kept awake while fishing, Roblox losing focus pauses and wins it back
 // instead of stopping, a dead screen capture is restarted, and failed casts trigger recovery keypresses.
+// --no-shakes: don't look for or press SHAKE buttons at all (the line is just cast and the reel is waited for).
+// KNOWN ISSUE this works around: shake detection throws up false rings on busy scenery (a grassy hill at the end of the
+// recorded route), see "Known issue: shake detection" in HANDOFF.md for what to fix.
+let noShakes = CommandLine.arguments.contains("--no-shakes")
 let stallScale = Double(ProcessInfo.processInfo.environment["FISCH_STALL_SCALE"] ?? "") ?? 1 // test hook: shrinks the stall limits
 let emptyLimit = Int(ProcessInfo.processInfo.environment["FISCH_EMPTY_LIMIT"] ?? "") ?? 8 // failed casts in a row before a recovery
 nonisolated(unsafe) var sleepAssertions: [IOPMAssertionID] = []
@@ -2045,6 +2049,8 @@ func run() async {
     var windowFrame = CGRect.zero
     var lastShakeTime = 0.0
     var shakeCandidate: (x: Double, y: Double, t: Double)?
+    var shakeStreak = 0
+    var castShakeSeen: (x: Double, y: Double, at: Date)?
     var lastEnter = Date.distantPast
     var lastNavToggle = Date.distantPast
     var navToggles = 0
@@ -2327,6 +2333,7 @@ func run() async {
                 focusLostSince = nil
             }
             print(restarting ? "Restarted." : "Fishing started; the Mac stays awake and problems are retried. Press = again to stop.")
+            if noShakes && !restarting { print("Shakes are OFF (--no-shakes): not looking for or pressing SHAKE buttons.") }
         }
 
         if let point = cast, !replaying {
@@ -2535,8 +2542,23 @@ func run() async {
             case "casting":
                 // A shake button means the line is already out (the cast went through without a readable meter):
                 // stop waiting for a meter and go click it. Checked every 0.25 s; the detector is too slow per frame.
-                if now.timeIntervalSince(lastShakeCheck) >= 0.25, let frame = try? reader.latest(), seeShake(frame) != nil {
+                // A button only counts when the same spot shows it on two checks in a row: textured scenery (a grassy hill) throws
+                // up a different false ring every frame, which used to end the cast before it started.
+                var shakeConfirmed = false
+                if !noShakes, now.timeIntervalSince(lastShakeCheck) >= 0.25, let frame = try? reader.latest() {
+                    if let shake = seeShake(frame) {
+                        if let prev = castShakeSeen, now.timeIntervalSince(prev.at) <= 0.6, hypot(prev.x - shake.point.x, prev.y - shake.point.y) <= 12 {
+                            shakeConfirmed = true
+                        } else {
+                            castShakeSeen = (shake.point.x, shake.point.y, now)
+                        }
+                    } else {
+                        castShakeSeen = nil
+                    }
+                }
+                if shakeConfirmed {
                     lastShakeCheck = now
+                    castShakeSeen = nil
                     print("Shake showing; the line is out.")
                     if held { mouse(false, at: point, pid: targetPID) }
                     held = false
@@ -2879,17 +2901,22 @@ func run() async {
                             held = shouldHold
                             sentInputs.append((time, held))
                         }
-                    } else if stage == "bite", let frame = try reader.latest(), frame.time > lastShakeTime,
+                    } else if !noShakes, stage == "bite", let frame = try reader.latest(), frame.time > lastShakeTime,
                               let shake = seeShake(frame) {
                         let button = shake.point
                         // Click only a button seen in the same place on two frames: glare and scenery can pass for
                         // one for a single frame.
-                        guard let prev = shakeCandidate, frame.time > prev.t, frame.time - prev.t <= 0.25,
-                              hypot(prev.x - button.x, prev.y - button.y) <= 12 else {
-                            shakeCandidate = (button.x, button.y, frame.time)
-                            break
+                        // Three frames in a row, in the same place: one or two can be glare, and textured scenery throws up a
+                        // different false ring each frame.
+                        if let prev = shakeCandidate, frame.time > prev.t, frame.time - prev.t <= 0.25, hypot(prev.x - button.x, prev.y - button.y) <= 12 {
+                            shakeStreak += 1
+                        } else {
+                            shakeStreak = 1
                         }
+                        shakeCandidate = (button.x, button.y, frame.time)
+                        guard shakeStreak >= 3 else { break }
                         shakeCandidate = nil
+                        shakeStreak = 0
                         // Prefer Roblox UI navigation: Enter presses the selected shake, so background and covering
                         // windows don't matter. Enter is only sent while the shake shows the selection ring, so it
                         // can never press another button (like the menu). If navigation won't select it, click.
