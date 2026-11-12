@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import ImageIO
+import IOKit.pwr_mgt
 import ScreenCaptureKit
 import VideoToolbox
 
@@ -1262,6 +1263,49 @@ func reelSpace(_ down: Bool, pid: pid_t) {
     }
 }
 
+// MARK: - Unattended running
+
+// Built to keep running for hours: the Mac is kept awake while fishing, Roblox losing focus pauses and wins it back
+// instead of stopping, a dead screen capture is restarted, and failed casts trigger recovery keypresses.
+let emptyLimit = Int(ProcessInfo.processInfo.environment["FISCH_EMPTY_LIMIT"] ?? "") ?? 8 // failed casts in a row before a recovery
+nonisolated(unsafe) var sleepAssertions: [IOPMAssertionID] = []
+
+func preventSleep(_ on: Bool) {
+    for id in sleepAssertions { IOPMAssertionRelease(id) }
+    sleepAssertions = []
+    guard on else { return }
+    for type in [kIOPMAssertionTypePreventUserIdleDisplaySleep, kIOPMAssertionTypePreventUserIdleSystemSleep] {
+        var id = IOPMAssertionID(0)
+        if IOPMAssertionCreateWithName(type as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn), "Fisch macro is fishing" as CFString, &id) == kIOReturnSuccess {
+            sleepAssertions.append(id)
+        }
+    }
+}
+
+// A banner and a sound, so a stop in the middle of the night isn't silent.
+func notify(_ text: String) {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+    process.arguments = ["-e", "display notification \"\(text.replacingOccurrences(of: "\"", with: "'"))\" with title \"Fisch macro\" sound name \"Basso\""]
+    try? process.run()
+}
+
+func residentMegabytes() -> Double {
+    var info = mach_task_basic_info()
+    var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size / MemoryLayout<integer_t>.size)
+    let result = withUnsafeMutablePointer(to: &info) {
+        $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &count) }
+    }
+    return result == KERN_SUCCESS ? Double(info.resident_size) / 1_048_576 : 0
+}
+
+func bringRobloxForward() {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+    process.arguments = ["-b", "com.roblox.RobloxPlayer"]
+    try? process.run()
+}
+
 // MARK: - Command line and fishing loop
 
 @MainActor
@@ -1651,6 +1695,53 @@ func run() async {
     var physicsFitTime = 0.0
     let heartbeatPath = ProcessInfo.processInfo.environment["FISCH_HEARTBEAT"]
     var lastHeartbeat = Date.distantPast
+    var stats = (catches: 0, reels: 0, shakes: 0, recoveries: 0, captureRestarts: 0)
+    var startedAt = Date()
+    var lastStatus = Date()
+    var emptyCasts = 0               // casts in a row where nothing happened (no shake, no reel)
+    var recoveries = 0               // recovery attempts since the last successful reel
+    var captureRestarts = 0
+    var captureLost = false
+    var lastFresh = 0.0
+    var focusLostSince: Date?
+    var lastReactivate = Date.distantPast
+
+    // Stops fishing and says why (also as a notification, so a stop while you're away isn't silent).
+    func halt(_ reason: String, saveScreen: Bool = false) {
+        if saveScreen, let frame = try? frames?.latest(),
+           let out = CGImageDestinationCreateWithURL(URL(fileURLWithPath: "stuck.png") as CFURL, "public.png" as CFString, 1, nil) {
+            CGImageDestinationAddImage(out, frame.image, nil)
+            CGImageDestinationFinalize(out)
+        }
+        if held {
+            if stage == "reel" { reelSpace(false, pid: targetPID) } else if let cast { mouse(false, at: cast, pid: targetPID) }
+        }
+        held = false
+        cast = nil
+        frames?.stop()
+        frames = nil
+        clipWriter?.finish()
+        clipWriter = nil
+        preventSleep(false)
+        print("Fishing stopped (\(reason)). \(stats.catches) fish, \(stats.reels) reels, \(stats.shakes) shakes, \(stats.recoveries) recoveries.")
+        notify("Stopped: \(reason)")
+    }
+
+    func reopenCapture() async -> Bool {
+        frames?.stop()
+        frames = nil
+        guard let window = robloxWindow(), let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true),
+              let game = content.windows.first(where: { $0.windowID == window.id }) else { return false }
+        robloxWindowID = window.id
+        capture.width = Int(window.frame.width)
+        capture.height = Int(window.frame.height)
+        guard let stream = try? FrameStream(filter: SCContentFilter(desktopIndependentWindow: game), config: capture),
+              (try? await stream.start()) != nil else { return false }
+        frames = stream
+        windowFrame = window.frame
+        targetPID = window.pid
+        return true
+    }
 
     while true {
         if cast == nil {
@@ -1728,7 +1819,14 @@ func run() async {
                 clipWriter = ClipWriter(folder: folder)
                 if let clipWriter { print("Recording to \(clipWriter.path)") }
             }
-            print("Fishing started with automatic cast timing. Press = again (or switch away from Roblox) to stop.")
+            if !replaying {
+                preventSleep(true)
+                (stats, startedAt, lastStatus, emptyCasts, recoveries, captureRestarts) = ((0, 0, 0, 0, 0), wallNow(), wallNow(), 0, 0, 0)
+                captureLost = false
+                lastFresh = hostTime()
+                focusLostSince = nil
+            }
+            print("Fishing started; the Mac stays awake and problems are retried. Press = again to stop.")
         }
 
         if let point = cast, !replaying {
@@ -1738,6 +1836,31 @@ func run() async {
             let escape = escNow && !escWasDown
             escWasDown = escNow
             let typed = !closed && !escape && poll(&terminalInput, 1, 0) > 0
+            if closed && !escape {
+                if focusLostSince == nil {
+                    focusLostSince = wallNow()
+                    if held { if stage == "reel" { reelSpace(false, pid: targetPID) } else { mouse(false, at: point, pid: targetPID) } }
+                    held = false
+                    print("Roblox lost focus to \(NSWorkspace.shared.frontmostApplication?.localizedName ?? "?"); pausing and trying to bring it back.")
+                }
+                if wallNow().timeIntervalSince(focusLostSince ?? wallNow()) > 900 {
+                    halt("Roblox has been out of focus for 15 minutes")
+                    continue
+                }
+                if wallNow().timeIntervalSince(lastReactivate) > 4 {
+                    lastReactivate = wallNow()
+                    bringRobloxForward()
+                }
+                try? await Task.sleep(for: .milliseconds(250))
+                continue
+            }
+            if !closed, focusLostSince != nil {
+                focusLostSince = nil
+                print("Roblox is back in front; resuming.")
+                stage = "cast"
+                since = wallNow()
+                lastFresh = hostTime()
+            }
             if closed || escape || typed {
                 if held {
                     if stage == "reel" { reelSpace(false, pid: targetPID) }
@@ -1752,7 +1875,8 @@ func run() async {
                 clipWriter = nil
                 let ages = frameAges.sorted()
                 if debugDir != nil, !ages.isEmpty { print(String(format: "Reel decisions: %d, frame age median %.0f ms, p95 %.0f ms.", ages.count, ages[ages.count / 2] * 1000, ages[ages.count * 95 / 100] * 1000)) }
-                print("Fishing stopped (\(escape ? "=" : closed ? "Roblox lost focus to \(NSWorkspace.shared.frontmostApplication?.localizedName ?? "?")" : "Terminal input")).")
+                preventSleep(false)
+                print("Fishing stopped (\(escape ? "=" : closed ? "Roblox lost focus to \(NSWorkspace.shared.frontmostApplication?.localizedName ?? "?")" : "Terminal input")). \(stats.catches) fish, \(stats.reels) reels, \(stats.shakes) shakes, \(stats.recoveries) recoveries.")
                 escWasDown = escNow // the same press must not start it again; wait for the key to come up
                 if typed {
                     guard let command = readLine(), command.lowercased() != "q" else { return }
@@ -1761,8 +1885,35 @@ func run() async {
             }
         }
 
+        if captureLost, cast != nil, !replaying {
+            captureLost = false
+            captureRestarts += 1
+            stats.captureRestarts += 1
+            if captureRestarts > 5 { halt("the screen capture could not be restored"); continue }
+            print("Screen capture lost; restarting it (\(captureRestarts)/5).")
+            if held {
+                if stage == "reel" { reelSpace(false, pid: targetPID) } else if let cast { mouse(false, at: cast, pid: targetPID) }
+            }
+            held = false
+            try? await Task.sleep(for: .seconds(3))
+            if await reopenCapture() {
+                stage = "cast"
+                since = wallNow()
+                lastFresh = hostTime()
+                print("Screen capture restored.")
+            } else {
+                captureLost = true
+            }
+            continue
+        }
+
         if let point = cast, let reader = frames {
             let now = wallNow()
+            // A stream that quietly stops delivering frames would stall the loop forever; treat it as a lost capture.
+            if !replaying {
+                if let latest = try? reader.latest(), hostTime() - latest.time < 0.5 { lastFresh = hostTime() }
+                else if hostTime() - lastFresh > 10 { captureLost = true; continue }
+            }
             if let clock = replayClock {
                 while recordedSpaceCursor < recordedSpace.count, recordedSpace[recordedSpaceCursor].t <= clock {
                     replaySpace.append(recordedSpace[recordedSpaceCursor])
@@ -1783,12 +1934,7 @@ func run() async {
             case "cast":
                 // Look before casting: a reel can already be running (macro restarted mid-catch).
                 guard let frame = try? reader.latest() else {
-                    if now.timeIntervalSince(since) >= 3 {
-                        reader.stop()
-                        frames = nil
-                        cast = nil
-                        print("No frames received from Roblox. Check Screen Recording permission and press Return to retry.")
-                    }
+                    if now.timeIntervalSince(since) >= 3 { captureLost = true }
                     break
                 }
                 guard hostTime() - frame.time < 0.2 else { break }
@@ -2116,7 +2262,7 @@ func run() async {
                             }
                             held = shouldHold
                         }
-                        if stage == "bite" { print("Reel bar detected."); castActivity = true }
+                        if stage == "bite" { print("Reel bar detected."); castActivity = true; emptyCasts = 0; stats.reels += 1; recoveries = 0; captureRestarts = 0 }
                         stage = "reel"
                         lastSeen = now
                     } else if stage == "reel" && missingTrackFrames >= 4 &&
@@ -2124,7 +2270,7 @@ func run() async {
                                 hostTime() - reelObservationTime < 0.10 {
                         if held { reelSpace(false, pid: targetPID) }
                         held = false
-                        print("Reel ended; waiting to recast.")
+                        stats.catches += 1; print("Reel ended; waiting to recast.")
                         missingTrackFrames = 0
                         reelHistory = []
                         barLog = []
@@ -2172,8 +2318,8 @@ func run() async {
                             if now.timeIntervalSince(lastEnter) >= 0.12 {
                                 pressKey(36, pid: targetPID) // Return
                                 lastEnter = now
-                                print("Shake pressed with Enter at \(Int(button.x)), \(Int(button.y)).")
-                                castActivity = true
+                                stats.shakes += 1; print("Shake pressed with Enter at \(Int(button.x)), \(Int(button.y)).")
+                                castActivity = true; emptyCasts = 0
                                 lastShakeTime = hostTime()
                             }
                             break
@@ -2201,8 +2347,8 @@ func run() async {
                         // Under another window (e.g. a floating chat window), a normal click would hit that window and
                         // steal focus, so send it straight to Roblox instead.
                         let covered = covers.contains(where: { $0.contains(target) })
-                        print("Shake clicked at \(Int(button.x)), \(Int(button.y))\(covered ? " (direct, under another window)" : "").")
-                        castActivity = true
+                        stats.shakes += 1; print("Shake clicked at \(Int(button.x)), \(Int(button.y))\(covered ? " (direct, under another window)" : "").")
+                        castActivity = true; emptyCasts = 0
                         saveDebug(frame.image, "shake\(castCount)_\(Int(button.x))_\(Int(button.y))")
                         await click(at: target, pid: targetPID, direct: covered)
                         if lastShakeClick.map({ hypot($0.x - button.x, $0.y - button.y) > 12 }) ?? true {
@@ -2214,18 +2360,31 @@ func run() async {
                         // An untimed cast may not have thrown at all (often the case right after a catch): shakes
                         // follow a real throw within ~2 s, so nothing (no shake, no reel) after 3.5 s means cast again.
                         print("Nothing after that cast; casting again.")
+                        emptyCasts += 1
                         stage = "cast"
                     } else if stage == "bite" && now.timeIntervalSince(since) > 90 {
                         print("No bite in 90 s; casting again.")
+                        emptyCasts += 1
                         stage = "cast"
                     }
+                    // Many casts in a row with nothing happening (a normal catch costs 1-3): the rod got unequipped or a menu
+                    // or popup is in the way. Alternate re-equipping (1) and Escape; if that doesn't help, stop and say so.
+                    if stage == "cast", emptyCasts >= emptyLimit {
+                        emptyCasts = 0
+                        recoveries += 1
+                        stats.recoveries += 1
+                        if recoveries > 5 {
+                            halt("casts keep failing; check Roblox (screen saved to stuck.png)", saveScreen: true)
+                            continue
+                        }
+                        let rodKey = recoveries % 2 == 1
+                        print("Recovery \(recoveries)/5: casts keep failing, pressing \(rodKey ? "1 to re-equip the rod" : "Escape to close any menu").")
+                        pressKey(rodKey ? 18 : 53, pid: targetPID)
+                        try? await Task.sleep(for: .milliseconds(900))
+                    }
                 } catch {
-                    if held { reelSpace(false, pid: targetPID) }
-                    held = false
-                    cast = nil
-                    frames?.stop()
-                    frames = nil
-                    print("Screen capture failed: \(error.localizedDescription)")
+                    print("Screen capture error: \(error.localizedDescription)")
+                    captureLost = true
                 }
             case "settle" where now.timeIntervalSince(since) >= 0.4:
                 // Recast as soon as the reel UI is gone; casting retries if the click is swallowed.
@@ -2240,6 +2399,12 @@ func run() async {
             default:
                 break
             }
+        }
+        if cast != nil, !replaying, wallNow().timeIntervalSince(lastStatus) >= 600 {
+            lastStatus = wallNow()
+            let up = Int(wallNow().timeIntervalSince(startedAt))
+            print(String(format: "Status: up %dh %02dm, %d fish, %d reels, %d casts, %d shakes, %d recoveries, %d capture restarts, %.0f MB.",
+                         up / 3600, up % 3600 / 60, stats.catches, stats.reels, castCount, stats.shakes, stats.recoveries, stats.captureRestarts, residentMegabytes()))
         }
         if let heartbeatPath, wallNow().timeIntervalSince(lastHeartbeat) >= 5 {
             try? stage.write(toFile: heartbeatPath, atomically: true, encoding: .utf8)
