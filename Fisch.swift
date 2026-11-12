@@ -829,6 +829,9 @@ func shakeButton(_ image: CGImage) -> CGPoint? {
         // Skip Roblox's top bar (round menu buttons) and the hotbar: real shakes appeared at 18-82% of the height.
         for cy in stride(from: max(rMax + rim, h / 10), to: min(h - rMax - rim, h * 9 / 10), by: max(2, rMin / 4)) {
             for cx in stride(from: rMax + rim, to: w - rMax - rim, by: max(2, rMin / 4)) {
+                // The weather/time icons beside the level and money counters (bottom right) are small rings too; real shakes
+                // were never seen in that corner, and a false one makes the macro think the line is out when it never cast.
+                if cx > w * 80 / 100, cy > h * 80 / 100 { continue }
                 // Every light pixel with a clearly darker pixel just outside it is a ring candidate.
                 var candidates: [[Int]] = []
                 var misses = 0
@@ -2045,6 +2048,7 @@ func run() async {
     var lastEnter = Date.distantPast
     var lastNavToggle = Date.distantPast
     var navToggles = 0
+    var navOn = false                // our estimate of whether Roblox UI navigation is on
     var lastShakeClick: (x: Double, y: Double, at: Date)?
     var pendingFish: Double?
     var lastShakeCheck = Date()
@@ -2517,6 +2521,11 @@ func run() async {
                 meterLock = nil
                 pendingFillTime = nil
                 debugHold = 0
+                if navOn { // a shake sequence that ended without a reel: don't cast with UI navigation still on
+                    pressKey(42, pid: targetPID)
+                    navOn = false
+                    try? await Task.sleep(for: .milliseconds(120))
+                }
                 mouse(true, at: point, pid: targetPID)
                 held = true
                 pressTime = hostTime()
@@ -2825,6 +2834,13 @@ func run() async {
                             }
                             held = shouldHold
                         }
+                        if stage == "bite", navOn {
+                            // With UI navigation on, Space and Enter press whatever is selected (a hotbar slot: it unequips the rod
+                            // or equips something else), so switch it off before steering the reel.
+                            pressKey(42, pid: targetPID)
+                            navOn = false
+                            try? await Task.sleep(for: .milliseconds(120))
+                        }
                         if stage == "bite" { print("Reel bar detected."); castActivity = true; emptyCasts = 0; stats.reels += 1; recoveries = 0; captureRestarts = 0; reconnectFailures = 0 }
                         stage = "reel"
                         lastSeen = now
@@ -2878,6 +2894,7 @@ func run() async {
                         // windows don't matter. Enter is only sent while the shake shows the selection ring, so it
                         // can never press another button (like the menu). If navigation won't select it, click.
                         if shake.selected {
+                            navOn = true // the selection ring is only there while UI navigation is on
                             if now.timeIntervalSince(lastEnter) >= 0.12 {
                                 pressKey(36, pid: targetPID) // Return
                                 lastEnter = now
@@ -2896,6 +2913,7 @@ func run() async {
                         }
                         if navToggles < 2 && now.timeIntervalSince(lastNavToggle) > 0.35 {
                             pressKey(42, pid: targetPID) // \ toggles UI navigation; a second try covers it having been on
+                            navOn.toggle()
                             navToggles += 1
                             lastNavToggle = now
                             break
