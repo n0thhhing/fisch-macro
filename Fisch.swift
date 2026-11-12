@@ -348,19 +348,26 @@ func observeReel(_ image: CGImage, expectedBar: Double? = nil, expectedWidth: Do
     var best: (y: Int, votes: Int, score: Int, caps: Bool)?
     for y in Swift.stride(from: max(margin, mid - dy(12)), through: min(h - margin - 1, mid + dy(12)), by: dy(2)) {
         let caps = capEvidence(x: capInset, y: y) && capEvidence(x: w - 1 - capInset, y: y)
-        let supported = columns.map { x -> Bool in
+        var barColumns = [Bool](repeating: false, count: columns.count)
+        let supported = columns.enumerated().map { index, x -> Bool in
             let middle = brightness(x, y)
             let outside = min(brightness(x, y - margin), brightness(x, y + margin))
             let top = brightness(x, y - rail), bottom = brightness(x, y + rail)
             let darkRail = max(top, middle, bottom) + 16 < outside && middle < 100
             let brightBar = min(top, middle, bottom) > outside + 30 && min(top, middle, bottom) >= 72
                 && max(top, middle, bottom) - min(top, middle, bottom) < 30
+            barColumns[index] = brightBar
             return darkRail || brightBar
         }
         let votes = supported.filter { $0 }.count
         let runs = zip(supported, supported.dropFirst()).filter { !$0 && $1 }.count
-        let score = votes - runs * 2 + (caps ? columns.count / 2 : 0)
-        if score > (best?.score ?? 0) { best = (y, votes, score, caps) }
+        // A solid bar block standing out from the scene is itself proof of the track, even when the rail and its end caps
+        // vanish into pitch-black scenery (the bar turns dim olive and the rail is black on black there).
+        var (run, longest) = (0, 0)
+        for on in barColumns { run = on ? run + 1 : 0; longest = max(longest, run) }
+        let blockOnly = longest >= max(6, columns.count / 14)
+        let score = votes - runs * 2 + (caps ? columns.count / 2 : 0) + (blockOnly ? columns.count / 3 : 0)
+        if score > (best?.score ?? 0) { best = (y, votes, score, caps || blockOnly) }
     }
     guard let track = best, track.caps || track.votes * 100 >= columns.count * 45 else {
         return (best?.votes ?? 0) * 100 >= columns.count * 30 ? .uncertain : .absent
@@ -1359,6 +1366,11 @@ func run() async {
                                    background: 0, railVisible: false, caps: true)
         precondition(observeReel(darkReel).reading.map { abs($0.barWidth - 0.355) < 0.03 } == true)
         let dimBar = reelFixture(width: 1710, height: 984, bar: 47..<300, fish: 610, background: 170, dim: true)
+        // Pitch-black scenery: rail, end caps and marker are invisible, but a solid bar block still proves the track.
+        precondition(observeReel(reelFixture(width: 1710, height: 984, bar: 270..<518, fish: nil, background: 0, railVisible: false)).trackVisible)
+        guard case .absent = observeReel(reelFixture(width: 1710, height: 984, bar: nil, fish: nil, background: 0, railVisible: false)) else {
+            preconditionFailure("Empty black scene must not look like a reel")
+        }
         precondition(observeReel(dimBar).reading.map { abs($0.barWidth - 0.365) < 0.025 } == true)
         let resized = reelFixture(width: 1280, height: 720, bar: 165..<191, fish: 176, background: 130)
         precondition(observeReel(resized).reading.map { $0.barWidth < 0.07 } == true)
