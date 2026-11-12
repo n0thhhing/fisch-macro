@@ -1267,6 +1267,7 @@ func reelSpace(_ down: Bool, pid: pid_t) {
 
 // Built to keep running for hours: the Mac is kept awake while fishing, Roblox losing focus pauses and wins it back
 // instead of stopping, a dead screen capture is restarted, and failed casts trigger recovery keypresses.
+let stallScale = Double(ProcessInfo.processInfo.environment["FISCH_STALL_SCALE"] ?? "") ?? 1 // test hook: shrinks the stall limits
 let emptyLimit = Int(ProcessInfo.processInfo.environment["FISCH_EMPTY_LIMIT"] ?? "") ?? 8 // failed casts in a row before a recovery
 nonisolated(unsafe) var sleepAssertions: [IOPMAssertionID] = []
 
@@ -1695,7 +1696,12 @@ func run() async {
     var physicsFitTime = 0.0
     let heartbeatPath = ProcessInfo.processInfo.environment["FISCH_HEARTBEAT"]
     var lastHeartbeat = Date.distantPast
-    var stats = (catches: 0, reels: 0, shakes: 0, recoveries: 0, captureRestarts: 0)
+    var stats = (catches: 0, reels: 0, shakes: 0, recoveries: 0, captureRestarts: 0, restarts: 0)
+    var autoRestart = false          // a stall was detected: stop and start again, like pressing = twice
+    var autoTries = 0
+    var lastAutoTry = Date.distantPast
+    var stageSince = Date()
+    var recentRestarts: [Date] = []
     var startedAt = Date()
     var lastStatus = Date()
     var emptyCasts = 0               // casts in a row where nothing happened (no shake, no reel)
@@ -1747,11 +1753,25 @@ func run() async {
         if cast == nil {
             // Waiting: start on Return here, or on = pressed in Roblox; = stops it too. Neither Roblox nor Fisch uses =,
             // so the toggle never does anything in the game (Escape opens Roblox's menu; Fisch uses `).
-            if !idlePrompted {
+            if !idlePrompted && !autoRestart {
                 print("Equip your rod and face water. Press = in Roblox (or Return here) to start; type q and Return to quit.")
                 idlePrompted = true
             }
             var start = false
+            if autoRestart {
+                if wallNow().timeIntervalSince(lastAutoTry) < 3 { try? await Task.sleep(for: .milliseconds(100)); continue }
+                lastAutoTry = wallNow()
+                autoTries += 1
+                if autoTries > 10 {
+                    autoRestart = false
+                    print("Could not restart after 10 tries; press = in Roblox to start again.")
+                    notify("Could not restart; press = in Roblox")
+                    continue
+                }
+                bringRobloxForward()
+                try? await Task.sleep(for: .milliseconds(400))
+                start = true
+            }
             if poll(&terminalInput, 1, 0) > 0 {
                 guard let command = readLine(), command.lowercased() != "q" else { return }
                 start = command.isEmpty
@@ -1767,6 +1787,7 @@ func run() async {
                 continue
             }
             idlePrompted = false
+            let restarting = autoRestart
             guard let roblox = NSRunningApplication.runningApplications(withBundleIdentifier: robloxID).first,
                   roblox.activate() else {
                 print("Could not focus Roblox. Open the game first.")
@@ -1819,14 +1840,23 @@ func run() async {
                 clipWriter = ClipWriter(folder: folder)
                 if let clipWriter { print("Recording to \(clipWriter.path)") }
             }
-            if !replaying {
+            autoRestart = false
+            autoTries = 0
+            stageSince = wallNow()
+            if !replaying && restarting {
                 preventSleep(true)
-                (stats, startedAt, lastStatus, emptyCasts, recoveries, captureRestarts) = ((0, 0, 0, 0, 0), wallNow(), wallNow(), 0, 0, 0)
+                captureLost = false
+                lastFresh = hostTime()
+                focusLostSince = nil
+                emptyCasts = 0
+            } else if !replaying {
+                preventSleep(true)
+                (stats, startedAt, lastStatus, emptyCasts, recoveries, captureRestarts) = ((0, 0, 0, 0, 0, 0), wallNow(), wallNow(), 0, 0, 0)
                 captureLost = false
                 lastFresh = hostTime()
                 focusLostSince = nil
             }
-            print("Fishing started; the Mac stays awake and problems are retried. Press = again to stop.")
+            print(restarting ? "Restarted." : "Fishing started; the Mac stays awake and problems are retried. Press = again to stop.")
         }
 
         if let point = cast, !replaying {
@@ -1905,6 +1935,31 @@ func run() async {
                 captureLost = true
             }
             continue
+        }
+
+        // Pressing = twice clears most stalls, so do exactly that when one stage has gone on far too long.
+        if cast != nil, !replaying, focusLostSince == nil {
+            let limit: Double = (stage == "reel" ? 180 : stage == "bite" ? 150 : 40) * stallScale
+            let stalled = wallNow().timeIntervalSince(stageSince)
+            if stalled > limit {
+                recentRestarts.append(wallNow())
+                recentRestarts.removeAll { wallNow().timeIntervalSince($0) > 900 }
+                if recentRestarts.count > 5 {
+                    halt("it keeps stalling in \(stage); check Roblox (screen saved to stuck.png)", saveScreen: true)
+                    continue
+                }
+                print("Stalled in \(stage) for \(Int(stalled)) s; restarting (like pressing = twice).")
+                stats.restarts += 1
+                if held { if stage == "reel" { reelSpace(false, pid: targetPID) } else if let cast { mouse(false, at: cast, pid: targetPID) } }
+                held = false
+                frames?.stop()
+                frames = nil
+                cast = nil
+                autoRestart = true
+                autoTries = 0
+                stage = "cast"
+                continue
+            }
         }
 
         if let point = cast, let reader = frames {
@@ -2403,14 +2458,15 @@ func run() async {
         if cast != nil, !replaying, wallNow().timeIntervalSince(lastStatus) >= 600 {
             lastStatus = wallNow()
             let up = Int(wallNow().timeIntervalSince(startedAt))
-            print(String(format: "Status: up %dh %02dm, %d fish, %d reels, %d casts, %d shakes, %d recoveries, %d capture restarts, %.0f MB.",
-                         up / 3600, up % 3600 / 60, stats.catches, stats.reels, castCount, stats.shakes, stats.recoveries, stats.captureRestarts, residentMegabytes()))
+            print(String(format: "Status: up %dh %02dm, %d fish, %d reels, %d casts, %d shakes, %d recoveries, %d capture restarts, %d restarts, %.0f MB.",
+                         up / 3600, up % 3600 / 60, stats.catches, stats.reels, castCount, stats.shakes, stats.recoveries, stats.captureRestarts, stats.restarts, residentMegabytes()))
         }
         if let heartbeatPath, wallNow().timeIntervalSince(lastHeartbeat) >= 5 {
             try? stage.write(toFile: heartbeatPath, atomically: true, encoding: .utf8)
             lastHeartbeat = wallNow()
         }
         if stage != shownStage {
+            stageSince = wallNow()
             if replaying || debugDir != nil { print(String(format: "  %.3f stage %@ -> %@", hostTime(), shownStage, stage)) }
             recordEvent("stage \(stage)")
             shownStage = stage
