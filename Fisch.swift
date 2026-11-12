@@ -484,16 +484,19 @@ extension Array where Element == Int {
 // The error and speed fed in are *predicted* for when this input lands (see predictReel), so the gains can be
 // stiff. Tuned in a simulator replaying recorded fish paths: on a bar of +-60 px the fish stays inside 82% of
 // the time vs 73% with plain look-ahead (+-103 px: 96% vs 94%).
-func reelDuty(error: Double, barSpeed: Double, trim: Double, barWidth: Double = 0.2) -> Double {
+func reelDuty(error: Double, barSpeed: Double, trim: Double, barWidth: Double = 0.2, hover: Double = 0.505) -> Double {
     // A narrow bar needs tighter centering and more braking to avoid oscillating across the fish.
     let gain = min(1.6, max(1, 0.2 / max(barWidth, 0.01)))
-    return min(1, max(0, 0.505 + gain * (16 * error - 4 * sqrt(gain) * barSpeed) + trim))
+    return min(1, max(0, hover + gain * (16 * error - 4 * sqrt(gain) * barSpeed) + trim))
 }
 
 // Where bar and fish will be when an input sent now reaches the game (~0.14 s), in track widths.
 // Fits position and speed over the last readings, then plays forward the inputs already sent but not landed,
 // using average rod physics (hold +1.18, release -1.42 track-widths/s^2; rods differ, `trim` absorbs the rest).
-struct BarPhysics { var push = 1.18, pull = 1.42, drag = 1.0 } // track widths/s^2, and 1/s
+struct BarPhysics {
+    var push = 1.18, pull = 1.42, drag = 1.0
+    var hover: Double { pull / (push + pull) }
+} // track widths/s^2, and 1/s
 
 func advanceReelBar(_ bar: inout Double, speed: inout Double, from start: Double, to end: Double,
                     sent: [(t: Double, held: Bool)], physics: BarPhysics, barWidth: Double = 0) {
@@ -513,22 +516,38 @@ func advanceReelBar(_ bar: inout Double, speed: inout Double, from start: Double
     }
 }
 
+func wallBrake(bar: Double, speed: Double, width: Double, physics: BarPhysics) -> Double? {
+    let edge = width / 2
+    let clearance = speed > 0 ? 1 - edge - bar : bar - edge
+    let deceleration = speed > 0 ? physics.pull : physics.push
+    guard abs(speed) > 0.08, clearance <= speed * speed / (2 * max(0.25, deceleration * 0.8)) + 0.008 else { return nil }
+    return speed > 0 ? 0 : 1
+}
+
 func predictReel(history: [(t: Double, bar: Double, fish: Double)], sent: [(t: Double, held: Bool)], now: Double,
-                 physics: BarPhysics = BarPhysics(), barWidth: Double = 0) -> (error: Double, barSpeed: Double) {
+                 physics: BarPhysics = BarPhysics(), barWidth: Double = 0) -> (error: Double, barSpeed: Double, brake: Double?) {
     let lag = 0.14
-    guard let last = history.last else { return (0, 0) }
+    guard let last = history.last else { return (0, 0, nil) }
     var (bar, fish, barSpeed, fishSpeed) = (last.bar, last.fish, 0.0, 0.0)
     if history.count >= 3 {
         barSpeed = slope(history.map { ($0.t, $0.bar) })
-        fishSpeed = slope(history.map { ($0.t, $0.fish) })
+        let fishPoints = history.map { (t: $0.t, y: $0.fish) }
+        let fullSpeed = slope(fishPoints)
+        let recentSpeed = slope(Array(fishPoints.suffix(3)))
+        // Lead only as far as both windows agree. An old slope can point the wrong way at a turn.
+        if fullSpeed * recentSpeed > 0 {
+            fishSpeed = copysign(min(abs(fullSpeed), abs(recentSpeed), 2), recentSpeed)
+        }
         let meanT = history.map(\.t).reduce(0, +) / Double(history.count)
         bar = history.map(\.bar).reduce(0, +) / Double(history.count) + barSpeed * (now - meanT)
-        fish = history.map(\.fish).reduce(0, +) / Double(history.count) + fishSpeed * (now - meanT)
+        fish = last.fish + fishSpeed * max(0, now - last.t)
     }
+    let immediateBrake = wallBrake(bar: bar, speed: barSpeed, width: barWidth, physics: physics)
     advanceReelBar(&bar, speed: &barSpeed, from: now, to: now + lag, sent: sent, physics: physics, barWidth: barWidth)
+    let brake = wallBrake(bar: bar, speed: barSpeed, width: barWidth, physics: physics) ?? immediateBrake
     let edge = barWidth / 2
     let target = min(1 - edge, max(edge, fish + fishSpeed * lag))
-    return (target - bar, barSpeed)
+    return (target - bar, barSpeed, brake)
 }
 
 // Rods differ a lot (Plastic ~+1.32/-1.35, Artisan ~+1.03/-1.50, Random Rod ~+0.83/-0.80 with drag ~3/s),
@@ -1241,6 +1260,15 @@ func run() async {
                                      barWidth: 0.2)
             precondition(abs(pinned.error) < 1e-9 && pinned.barSpeed == 0)
         }
+        let physics = BarPhysics()
+        precondition(wallBrake(bar: 0.84, speed: 0.5, width: 0.2, physics: physics) == 0)
+        precondition(wallBrake(bar: 0.16, speed: -0.5, width: 0.2, physics: physics) == 1)
+        precondition(wallBrake(bar: 0.5, speed: 0.5, width: 0.2, physics: physics) == nil)
+        precondition(wallBrake(bar: 0.9, speed: 0.02, width: 0.2, physics: physics) == nil)
+        let turn = [(0.0, 0.5, 0.3), (0.02, 0.5, 0.45), (0.04, 0.5, 0.60),
+                    (0.06, 0.5, 0.58), (0.08, 0.5, 0.55)]
+        let turning = predictReel(history: turn, sent: [], now: 0.08)
+        precondition(turning.error > 0 && turning.error < 0.08)
         let sag = predictReel(history: still, sent: [(-1, false)], now: 0.08)
         precondition(abs(sag.error - 0.0139) < 0.001 && sag.barSpeed < 0)
         // A press already in flight is counted: same scene, held since 0.2 s ago -> bar rises instead.
@@ -1916,8 +1944,9 @@ func run() async {
                                                         drag: 0.7 * rodPhysics.drag + 0.3 * fitted.drag)
                                 if debugDir != nil { print(String(format: "  rod physics push %.2f pull %.2f drag %.2f", rodPhysics.push, rodPhysics.pull, rodPhysics.drag)) }
                             }
-                            let (error, barSpeed) = predictReel(history: reelHistory, sent: sentInputs, now: hostNow, physics: rodPhysics, barWidth: reelWidth ?? 0)
-                            let duty = reelDuty(error: error, barSpeed: barSpeed, trim: reelTrim, barWidth: reelWidth ?? reading.barWidth)
+                            let (error, barSpeed, brake) = predictReel(history: reelHistory, sent: sentInputs, now: hostNow, physics: rodPhysics, barWidth: reelWidth ?? 0)
+                            let duty = brake ?? reelDuty(error: error, barSpeed: barSpeed, trim: reelTrim,
+                                                        barWidth: reelWidth ?? reading.barWidth, hover: rodPhysics.hover)
                             // Learn the trim only while not maxed out, so it can't wind up during a long chase.
                             let edge = (reelWidth ?? reading.barWidth) / 2
                             if duty > 0 && duty < 1 && bar > edge + 0.02 && bar < 1 - edge - 0.02 { reelTrim = min(0.4, max(-0.4, reelTrim + 4 * error * dt)) }
@@ -1965,8 +1994,9 @@ func run() async {
                         if let last = reelHistory.last, time - last.t <= 0.10 {
                             if latest?.time == reelObservationTime, reelObservationTime > lastFrameTime {
                                 lastFrameTime = reelObservationTime
-                                let (error, speed) = predictReel(history: reelHistory, sent: sentInputs, now: time, physics: rodPhysics, barWidth: reelWidth ?? 0)
-                                dutyAccumulator += reelDuty(error: error, barSpeed: speed, trim: reelTrim, barWidth: reelWidth ?? 0.2)
+                                let (error, speed, brake) = predictReel(history: reelHistory, sent: sentInputs, now: time, physics: rodPhysics, barWidth: reelWidth ?? 0)
+                                dutyAccumulator += brake ?? reelDuty(error: error, barSpeed: speed, trim: reelTrim,
+                                                                     barWidth: reelWidth ?? 0.2, hover: rodPhysics.hover)
                                 shouldHold = dutyAccumulator >= 0.5
                                 if shouldHold { dutyAccumulator -= 1 }
                             }
