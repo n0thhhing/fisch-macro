@@ -3,3 +3,4 @@ recordings/
 logs/
 *.tmp
 .DS_Store
+route.json

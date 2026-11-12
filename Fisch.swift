@@ -1263,6 +1263,175 @@ func reelSpace(_ down: Bool, pid: pid_t) {
     }
 }
 
+// MARK: - Route to the fishing spot
+
+// A recorded walk from spawn to the fishing spot (keys, mouse buttons, camera drags, scrolling), replayed after the macro
+// rejoins the game. Mouse positions are stored relative to the Roblox window, so the window can sit anywhere.
+struct RouteEvent: Codable {
+    var t: Double
+    var k: String        // key, mod, btn, move, scroll
+    var c = 0            // key code, button (0 left, 1 right, 2 other) or held button for a move (-1 none)
+    var d = false        // down
+    var x = 0.0, y = 0.0 // window-relative position
+    var dx = 0.0, dy = 0.0
+}
+
+let fischPlaceID = "16732694052" // Fisch, https://www.roblox.com/games/16732694052/Fisch
+let programDirectory = (Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])).resolvingSymlinksInPath().deletingLastPathComponent()
+let routeURL = programDirectory.appendingPathComponent("route.json")
+
+nonisolated(unsafe) var routeEvents: [RouteEvent] = []
+nonisolated(unsafe) var routeStart = 0.0
+nonisolated(unsafe) var routeFrame = CGRect.zero
+nonisolated(unsafe) var routeStopped = false
+nonisolated(unsafe) var routeTap: CFMachPort?
+
+let modifierMasks: [Int: CGEventFlags] = [56: .maskShift, 60: .maskShift, 59: .maskControl, 62: .maskControl,
+                                          58: .maskAlternate, 61: .maskAlternate, 55: .maskCommand, 54: .maskCommand]
+
+func routeCallback(_ proxy: CGEventTapProxy, _ type: CGEventType, _ event: CGEvent, _ info: UnsafeMutableRawPointer?) -> Unmanaged<CGEvent>? {
+    if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+        if let routeTap { CGEvent.tapEnable(tap: routeTap, enable: true) }
+        return Unmanaged.passUnretained(event)
+    }
+    let t = CACurrentMediaTime() - routeStart
+    let frame = routeFrame
+    let location = event.location
+    let (x, y) = ((location.x - frame.minX) / max(1, frame.width), (location.y - frame.minY) / max(1, frame.height))
+    let code = Int(event.getIntegerValueField(.keyboardEventKeycode))
+    switch type {
+    case .keyDown, .keyUp:
+        if type == .keyDown, code == 24, event.flags.contains(.maskControl) { routeStopped = true; break } // Control+= finishes
+        if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 { routeEvents.append(RouteEvent(t: t, k: "key", c: code, d: type == .keyDown)) }
+    case .flagsChanged:
+        if let mask = modifierMasks[code] { routeEvents.append(RouteEvent(t: t, k: "mod", c: code, d: event.flags.contains(mask))) }
+    case .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp:
+        let button = [.leftMouseDown, .leftMouseUp].contains(type) ? 0 : ([.rightMouseDown, .rightMouseUp].contains(type) ? 1 : 2)
+        routeEvents.append(RouteEvent(t: t, k: "btn", c: button, d: [.leftMouseDown, .rightMouseDown, .otherMouseDown].contains(type), x: x, y: y))
+    case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+        let held = type == .leftMouseDragged ? 0 : (type == .rightMouseDragged ? 1 : (type == .otherMouseDragged ? 2 : -1))
+        let (dx, dy) = (event.getDoubleValueField(.mouseEventDeltaX), event.getDoubleValueField(.mouseEventDeltaY))
+        if let last = routeEvents.last, last.k == "move", last.c == held, t - last.t < 0.016 { // keep it to ~60 per second
+            routeEvents[routeEvents.count - 1].dx += dx; routeEvents[routeEvents.count - 1].dy += dy
+            routeEvents[routeEvents.count - 1].x = x; routeEvents[routeEvents.count - 1].y = y
+        } else {
+            routeEvents.append(RouteEvent(t: t, k: "move", c: held, x: x, y: y, dx: dx, dy: dy))
+        }
+    case .scrollWheel:
+        routeEvents.append(RouteEvent(t: t, k: "scroll", dy: Double(event.getIntegerValueField(.scrollWheelEventDeltaAxis1))))
+    default: break
+    }
+    return Unmanaged.passUnretained(event)
+}
+
+// --record-route: walk from spawn to the fishing spot in Roblox; stand still for a second, then press Control+=.
+@MainActor
+func recordRoute() async {
+    guard CGPreflightListenEventAccess() || CGRequestListenEventAccess() else {
+        print("Recording needs Input Monitoring permission (System Settings → Privacy & Security → Input Monitoring) for this terminal app.")
+        return
+    }
+    guard let window = robloxWindow() else { print("Roblox window not found. Open the game at your spawn point first."); return }
+    let mask: [CGEventType] = [.keyDown, .keyUp, .flagsChanged, .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown,
+                               .otherMouseUp, .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .scrollWheel]
+    guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .listenOnly,
+                                      eventsOfInterest: mask.reduce(0) { $0 | (1 << $1.rawValue) }, callback: routeCallback, userInfo: nil) else {
+        print("Could not start listening to input. Check Input Monitoring and Accessibility permissions.")
+        return
+    }
+    routeTap = tap
+    let source = CFMachPortCreateRunLoopSource(nil, tap, 0)
+    CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+    NSRunningApplication(processIdentifier: window.pid)?.activate()
+    print("Make sure you are at your spawn point in Roblox. Recording starts in 5 seconds...")
+    for n in stride(from: 5, through: 1, by: -1) { print("\(n)..."); try? await Task.sleep(for: .seconds(1)) }
+    routeFrame = robloxWindow()?.frame ?? window.frame
+    routeEvents = []
+    routeStopped = false
+    routeStart = CACurrentMediaTime()
+    print("Recording: walk to your fishing spot, stand still for a second, then press Control+= to finish.")
+    while !routeStopped { try? await Task.sleep(for: .milliseconds(50)) }
+    let end = CACurrentMediaTime() - routeStart
+    // Drop the moment of reaching for the finish chord, then make sure every key and button that was pressed gets released.
+    var events = routeEvents.filter { $0.t < end - 0.6 }
+    var downKeys = Set<Int>(), downButtons = Set<Int>(), downMods = Set<Int>()
+    for e in events {
+        if e.k == "key" { if e.d { downKeys.insert(e.c) } else { downKeys.remove(e.c) } }
+        if e.k == "mod" { if e.d { downMods.insert(e.c) } else { downMods.remove(e.c) } }
+        if e.k == "btn" { if e.d { downButtons.insert(e.c) } else { downButtons.remove(e.c) } }
+    }
+    let tail = (events.last?.t ?? 0) + 0.05
+    for c in downKeys { events.append(RouteEvent(t: tail, k: "key", c: c, d: false)) }
+    for c in downMods { events.append(RouteEvent(t: tail, k: "mod", c: c, d: false)) }
+    for c in downButtons { events.append(RouteEvent(t: tail, k: "btn", c: c, d: false, x: events.last?.x ?? 0.5, y: events.last?.y ?? 0.5)) }
+    guard events.contains(where: { $0.k == "key" }) else { print("No key presses were recorded, so nothing was saved. (Is Input Monitoring on for this terminal?)"); return }
+    try? JSONEncoder().encode(events).write(to: routeURL)
+    print("Saved \(events.count) events (\(String(format: "%.1f", tail)) s) to \(routeURL.path).")
+}
+
+// Plays the recorded route into Roblox (which must be in front).
+func playRoute(frame: CGRect) async -> Bool {
+    guard let data = try? Data(contentsOf: routeURL), let events = try? JSONDecoder().decode([RouteEvent].self, from: data), !events.isEmpty else { return false }
+    let start = CACurrentMediaTime()
+    func point(_ e: RouteEvent) -> CGPoint { CGPoint(x: frame.minX + e.x * frame.width, y: frame.minY + e.y * frame.height) }
+    for e in events.sorted(by: { $0.t < $1.t }) {
+        let wait = e.t - (CACurrentMediaTime() - start)
+        if wait > 0 { try? await Task.sleep(for: .milliseconds(Int(wait * 1000))) }
+        switch e.k {
+        case "key":
+            CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(e.c), keyDown: e.d)?.post(tap: .cghidEventTap)
+        case "mod":
+            if let flag = modifierMasks[e.c], let event = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(e.c), keyDown: e.d) {
+                event.type = .flagsChanged
+                event.flags = e.d ? flag : []
+                event.post(tap: .cghidEventTap)
+            }
+        case "btn":
+            let types: [(down: CGEventType, up: CGEventType, button: CGMouseButton)] = [(.leftMouseDown, .leftMouseUp, .left), (.rightMouseDown, .rightMouseUp, .right), (.otherMouseDown, .otherMouseUp, .center)]
+            let t = types[min(2, max(0, e.c))]
+            let event = CGEvent(mouseEventSource: nil, mouseType: e.d ? t.down : t.up, mouseCursorPosition: point(e), mouseButton: t.button)
+            event?.setIntegerValueField(.mouseEventClickState, value: 1)
+            event?.post(tap: .cghidEventTap)
+        case "move":
+            let type: CGEventType = e.c == 0 ? .leftMouseDragged : (e.c == 1 ? .rightMouseDragged : (e.c == 2 ? .otherMouseDragged : .mouseMoved))
+            let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point(e), mouseButton: e.c == 1 ? .right : (e.c == 2 ? .center : .left))
+            event?.setDoubleValueField(.mouseEventDeltaX, value: e.dx)
+            event?.setDoubleValueField(.mouseEventDeltaY, value: e.dy)
+            event?.post(tap: .cghidEventTap)
+        case "scroll":
+            CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: Int32(e.dy), wheel2: 0, wheel3: 0)?.post(tap: .cghidEventTap)
+        default: break
+        }
+    }
+    return true
+}
+
+// Joins Fisch through Roblox's deep link, waits for the game to load, walks the recorded route and equips the rod.
+func rejoinFisch() async -> Bool {
+    let open = Process()
+    open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+    open.arguments = ["roblox://placeId=\(fischPlaceID)"]
+    try? open.run()
+    var appeared = false
+    for _ in 0..<60 { // up to 2 minutes for Roblox to start
+        try? await Task.sleep(for: .seconds(2))
+        if !NSRunningApplication.runningApplications(withBundleIdentifier: "com.roblox.RobloxPlayer").isEmpty, robloxWindow() != nil { appeared = true; break }
+    }
+    guard appeared else { return false }
+    let loading = Double(ProcessInfo.processInfo.environment["FISCH_JOIN_WAIT"] ?? "") ?? 50
+    print("Roblox is up; waiting \(Int(loading)) s for the game to load.")
+    try? await Task.sleep(for: .seconds(loading))
+    bringRobloxForward()
+    try? await Task.sleep(for: .seconds(2))
+    guard let window = robloxWindow() else { return false }
+    if await playRoute(frame: window.frame) { print("Walked the recorded route.") }
+    else { print("No route saved (record one with ./Fisch --record-route); fishing from wherever the game put the character.") }
+    try? await Task.sleep(for: .milliseconds(1500))
+    pressKey(18, pid: window.pid) // 1: equip the rod
+    try? await Task.sleep(for: .seconds(1))
+    return true
+}
+
 // MARK: - Unattended running
 
 // Built to keep running for hours: the Mac is kept awake while fishing, Roblox losing focus pauses and wins it back
@@ -1550,6 +1719,22 @@ func run() async {
         }
         return
     }
+    if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--record-route" {
+        await recordRoute()
+        return
+    }
+    if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--reconnect" {
+        // Test the rejoin on demand: leaves the current game, rejoins Fisch, walks the route, equips the rod.
+        print(await rejoinFisch() ? "Rejoined." : "Could not rejoin.")
+        return
+    }
+    if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--play-route" {
+        guard let window = robloxWindow() else { print("Roblox window not found."); return }
+        NSRunningApplication(processIdentifier: window.pid)?.activate()
+        try? await Task.sleep(for: .seconds(1))
+        print(await playRoute(frame: window.frame) ? "Route played." : "No route saved yet: run ./Fisch --record-route first.")
+        return
+    }
     if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--record" {
         await recordOnly(folder: CommandLine.arguments[2], seconds: CommandLine.arguments.count > 3 ? Double(CommandLine.arguments[3]) ?? 60 : 60)
         return
@@ -1731,6 +1916,49 @@ func run() async {
         preventSleep(false)
         print("Fishing stopped (\(reason)). \(stats.catches) fish, \(stats.reels) reels, \(stats.shakes) shakes, \(stats.recoveries) recoveries.")
         notify("Stopped: \(reason)")
+    }
+
+    var recentReconnects: [Date] = []
+    var reconnectCount = 0
+    var lastAliveCheck = Date()
+
+    // Rejoins Fisch through Roblox's deep link, waits for it to load, walks the recorded route to the fishing spot and
+    // equips the rod. Returns false if Roblox never came back.
+    func reconnect(_ reason: String) async -> Bool {
+        print("Reconnecting (\(reason)): rejoining Fisch...")
+        notify("Reconnecting: \(reason)")
+        if held { if stage == "reel" { reelSpace(false, pid: targetPID) } else if let cast { mouse(false, at: cast, pid: targetPID) } }
+        held = false
+        frames?.stop()
+        frames = nil
+        cast = nil
+        return await rejoinFisch()
+    }
+
+    // Used where fishing would otherwise give up: a dropped connection looks exactly like "nothing works".
+    func giveUpOrReconnect(_ reason: String) async {
+        recentReconnects.removeAll { wallNow().timeIntervalSince($0) > 7200 }
+        if recentReconnects.count >= 3 {
+            halt("\(reason), and it already reconnected 3 times in 2 hours", saveScreen: true)
+            return
+        }
+        if let frame = try? frames?.latest(), let out = CGImageDestinationCreateWithURL(URL(fileURLWithPath: "stuck.png") as CFURL, "public.png" as CFString, 1, nil) {
+            CGImageDestinationAddImage(out, frame.image, nil)
+            CGImageDestinationFinalize(out)
+        }
+        recentReconnects.append(wallNow())
+        reconnectCount += 1
+        if await reconnect(reason) {
+            autoRestart = true
+            autoTries = 0
+            recentRestarts = []
+            recoveries = 0
+            emptyCasts = 0
+            captureRestarts = 0
+            stage = "cast"
+        } else {
+            halt("could not rejoin the game (\(reason))", saveScreen: false)
+        }
     }
 
     func reopenCapture() async -> Bool {
@@ -1919,7 +2147,7 @@ func run() async {
             captureLost = false
             captureRestarts += 1
             stats.captureRestarts += 1
-            if captureRestarts > 5 { halt("the screen capture could not be restored"); continue }
+            if captureRestarts > 5 { await giveUpOrReconnect("the screen capture could not be restored"); continue }
             print("Screen capture lost; restarting it (\(captureRestarts)/5).")
             if held {
                 if stage == "reel" { reelSpace(false, pid: targetPID) } else if let cast { mouse(false, at: cast, pid: targetPID) }
@@ -1937,6 +2165,14 @@ func run() async {
             continue
         }
 
+        if cast != nil, !replaying, wallNow().timeIntervalSince(lastAliveCheck) > 2 {
+            lastAliveCheck = wallNow()
+            if NSRunningApplication.runningApplications(withBundleIdentifier: robloxID).isEmpty {
+                await giveUpOrReconnect("Roblox closed")
+                continue
+            }
+        }
+
         // Pressing = twice clears most stalls, so do exactly that when one stage has gone on far too long.
         if cast != nil, !replaying, focusLostSince == nil {
             let limit: Double = (stage == "reel" ? 180 : stage == "bite" ? 150 : 40) * stallScale
@@ -1945,7 +2181,7 @@ func run() async {
                 recentRestarts.append(wallNow())
                 recentRestarts.removeAll { wallNow().timeIntervalSince($0) > 900 }
                 if recentRestarts.count > 5 {
-                    halt("it keeps stalling in \(stage); check Roblox (screen saved to stuck.png)", saveScreen: true)
+                    await giveUpOrReconnect("it keeps stalling in \(stage)")
                     continue
                 }
                 print("Stalled in \(stage) for \(Int(stalled)) s; restarting (like pressing = twice).")
@@ -2429,7 +2665,7 @@ func run() async {
                         recoveries += 1
                         stats.recoveries += 1
                         if recoveries > 5 {
-                            halt("casts keep failing; check Roblox (screen saved to stuck.png)", saveScreen: true)
+                            await giveUpOrReconnect("casts keep failing")
                             continue
                         }
                         let rodKey = recoveries % 2 == 1
@@ -2458,8 +2694,8 @@ func run() async {
         if cast != nil, !replaying, wallNow().timeIntervalSince(lastStatus) >= 600 {
             lastStatus = wallNow()
             let up = Int(wallNow().timeIntervalSince(startedAt))
-            print(String(format: "Status: up %dh %02dm, %d fish, %d reels, %d casts, %d shakes, %d recoveries, %d capture restarts, %d restarts, %.0f MB.",
-                         up / 3600, up % 3600 / 60, stats.catches, stats.reels, castCount, stats.shakes, stats.recoveries, stats.captureRestarts, stats.restarts, residentMegabytes()))
+            print(String(format: "Status: up %dh %02dm, %d fish, %d reels, %d casts, %d shakes, %d recoveries, %d capture restarts, %d restarts, %d reconnects, %.0f MB.",
+                         up / 3600, up % 3600 / 60, stats.catches, stats.reels, castCount, stats.shakes, stats.recoveries, stats.captureRestarts, stats.restarts, reconnectCount, residentMegabytes()))
         }
         if let heartbeatPath, wallNow().timeIntervalSince(lastHeartbeat) >= 5 {
             try? stage.write(toFile: heartbeatPath, atomically: true, encoding: .utf8)
