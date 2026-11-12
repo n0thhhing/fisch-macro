@@ -310,6 +310,9 @@ enum ReelObservation {
     }
 }
 
+// Width of the last music-rod bar read cleanly (track widths); the same rod keeps the same bar size.
+nonisolated(unsafe) var darkSkinSpan: Double?
+
 func observeReel(_ image: CGImage, expectedBar: Double? = nil, expectedWidth: Double? = nil,
                  expectedFish: Double? = nil, fishAge: Double = 0, minBarWidth: Double = 0, motionTolerance: Double = 0.07) -> ReelObservation {
     let region = reelRegion(image.width, image.height)
@@ -388,6 +391,30 @@ func observeReel(_ image: CGImage, expectedBar: Double? = nil, expectedWidth: Do
         }
         let score = votes - runs * 2 + (caps ? columns.count / 2 : 0) + (blockOnly ? columns.count / 3 : 0)
         if score > (best?.score ?? 0) { best = (y, votes, score, caps || blockOnly) }
+    }
+    // Music-rod skin over dark scenery: the rail is black on black and cannot be seen, but the fish is a pure-white
+    // vertical line standing taller than the bar. Place the track from that line when the rail search finds nothing.
+    var trackFromLine = false
+    if best == nil || !(best!.caps || best!.votes * 100 >= columns.count * 45) {
+        func whiteAt(_ x: Int, _ row: Int) -> Bool {
+            guard x >= 0, x < w, row >= 0, row < h else { return false }
+            let i = row * bytesPerRow + x * 4
+            return min(pixels[i], pixels[i + 1], pixels[i + 2]) >= 225
+        }
+        // The fish line is a thin white stroke about 60 px tall with nothing white beside or beyond it; bright scenery
+        // and text are wider or taller.
+        func isolatedLine(_ x: Int, _ row: Int) -> Bool {
+            (-dy(20)...dy(20)).allSatisfy { whiteAt(x, row + $0) } && !whiteAt(x, row - dy(38)) && !whiteAt(x, row + dy(38))
+                && !whiteAt(x - dy(10), row) && !whiteAt(x + dy(10), row)
+        }
+        let lineRows = Swift.stride(from: max(margin, mid - dy(12)), through: min(h - margin - 1, mid + dy(12)), by: dy(2)).filter { row in
+            let hits = (nominalInset..<(w - nominalInset)).filter { x in
+                isolatedLine(x, row)
+            }
+            let runs = hits.splitIntoRuns().filter { $0.count >= 2 && $0.count <= dy(12) }
+            return runs.count == 1 && hits.count <= dy(12)
+        }
+        if let row = lineRows.sorted()[safe: lineRows.count / 2] { best = (row, columns.count, columns.count, true); trackFromLine = true }
     }
     guard let track = best, track.caps || track.votes * 100 >= columns.count * 45 else {
         return (best?.votes ?? 0) * 100 >= columns.count * 30 ? .uncertain : .absent
@@ -495,7 +522,13 @@ func observeReel(_ image: CGImage, expectedBar: Double? = nil, expectedWidth: Do
                 let i = row * bytesPerRow + x * 4
                 return min(pixels[i], pixels[i + 1], pixels[i + 2]) >= 225
             }
+            func whiteNear(_ dx: Int, _ row: Int) -> Bool {
+                guard x + dx >= 0, x + dx < w, row >= 0, row < h else { return false }
+                let i = row * bytesPerRow + (x + dx) * 4
+                return min(pixels[i], pixels[i + 1], pixels[i + 2]) >= 225
+            }
             return tall.allSatisfy(white) && rows.filter(white).count >= 3 && !boxes.contains(where: { $0.contains(x) })
+                && !whiteNear(0, y - dy(38)) && !whiteNear(0, y + dy(38)) && !whiteNear(-dy(10), y) && !whiteNear(dy(10), y)
         }
         let lines = whites.splitIntoRuns().filter { $0.count >= 2 && $0.count <= dy(12) }
         let hint = expectedFish ?? 0.5
@@ -541,7 +574,12 @@ func observeReel(_ image: CGImage, expectedBar: Double? = nil, expectedWidth: Do
                     x += 1
                 }
                 // Once the bar's width is known, the pale left outline alone places the bar.
-                let span = expectedWidth ?? Double(lastDark - l) / width
+                // Over dark scenery the rail is as dark as the bar body, so the scan runs on past the bar's end: then fall
+                // back on the width seen last (this rod's bar is the same size every reel).
+                let scanned = Double(lastDark - l) / width
+                let cleanScan = (0.07...0.25).contains(scanned)
+                let span = expectedWidth ?? (cleanScan ? scanned : (darkSkinSpan ?? 0.147))
+                if expectedWidth == nil, cleanScan { darkSkinSpan = scanned }
                 guard span >= 0.07, span <= 0.4 else { continue }
                 let centre = position(l) + span / 2
                 if let expectedBar, abs(centre - expectedBar) > motionTolerance { continue }
@@ -559,7 +597,7 @@ func observeReel(_ image: CGImage, expectedBar: Double? = nil, expectedWidth: Do
         }
     }
     guard let bar = bars.max(by: { $0.score < $1.score }),
-          !bars.contains(where: { abs($0.bar - bar.bar) > 0.045 && $0.score >= bar.score - 0.5 }) else { return .visible }
+          !bars.contains(where: { abs($0.bar - bar.bar) > 0.045 && $0.score >= bar.score - 0.5 }) else { return trackFromLine ? .absent : .visible }
 
     let strip = CGRect(x: region.minX, y: region.minY + CGFloat(y - dy(20)), width: region.width, height: CGFloat(rail * 2))
     let icon = fishIcon(image, strip: strip).map { Int($0.rounded()) }.flatMap { x in
@@ -602,6 +640,10 @@ func observeReel(_ image: CGImage, expectedBar: Double? = nil, expectedWidth: Do
     // A fish never travels this far in one frame; a reading that does is a misdetected icon, so report nothing.
     if let expectedFish, abs(fish - expectedFish) > 0.12 + fishAge * 0.8 { return .visible }
     return .reading((fish, bar.bar, bar.width))
+}
+
+extension Array {
+    subscript(safe index: Int) -> Element? { indices.contains(index) ? self[index] : nil }
 }
 
 extension Array where Element == Int {
