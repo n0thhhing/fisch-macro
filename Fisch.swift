@@ -403,7 +403,8 @@ let castTarget = 0.94
 // A real cast meter climbs: at least 3 readings, a rise of 10%+, and mostly rising up to its highest point.
 func meterClimbs(_ readings: [(value: Double, time: Double)]) -> Bool {
     let values = readings.map(\.value)
-    guard values.count >= 3, let top = values.indices.max(by: { values[$0] < values[$1] }),
+    guard values.count >= 3, zip(readings, readings.dropFirst()).allSatisfy({ $0.time < $1.time }),
+          let top = values.indices.max(by: { values[$0] < values[$1] }),
           values[top] - (values.min() ?? 0) >= 0.1, top >= 2 else { return false }
     let steps = Array(zip(values[..<top], values[1...top]))
     return steps.filter { $1 > $0 }.count * 10 >= steps.count * 6
@@ -416,13 +417,24 @@ func castFill(_ image: CGImage) -> Double? { castFills(image).first?.fill }
 // Every meter-like candidate in the frame (top to bottom). Catch-celebration graphics (XP bar, level number,
 // weapon glow) can look like a meter in a single frame and sit above the real one, so the caster follows each
 // candidate over time and locks onto the one whose fill actually rises.
-func castFills(_ image: CGImage) -> [(x: Int, y: Int, fill: Double)] {
+struct CastMeter {
+    let x: Int, y: Int, bottom: Int
+    let fill: Double
+
+    func distance(to other: CastMeter, scale: Int) -> Int? {
+        let (dx, dy, db) = (abs(x - other.x), abs(y - other.y), abs(bottom - other.bottom))
+        guard max(dx, dy, db) <= max(4, scale / 100) else { return nil }
+        return dx + dy + db
+    }
+}
+
+func castFills(_ image: CGImage) -> [CastMeter] {
     // Starts below the catch popup (XP bar and level number at ~21-27% of the height, which animate and "climb");
     // the meter's top has been at 33-48% in every recording.
     let region = CGRect(x: Int(Double(image.width) * 0.35), y: Int(Double(image.height) * 0.28),
                         width: Int(Double(image.width) * 0.40), height: Int(Double(image.height) * 0.57))
     guard let crop = image.cropping(to: region) else { return [] }
-    var found: [(x: Int, y: Int, fill: Double)] = []
+    var columns: [CastMeter] = []
     let (w, h) = (crop.width, crop.height)
     var pixels = [UInt8](repeating: 0, count: w * h * 4)
     let maxLength = image.height * 2 / 5
@@ -439,9 +451,9 @@ func castFills(_ image: CGImage) -> [(x: Int, y: Int, fill: Double)] {
         func green(_ x: Int, _ y: Int) -> Bool { let (r, g, b) = rgb(x, y); return g > 100 && g - r > 20 && g - b > 25 }
         // Fill is white with a moving gray shine band (down to ~130); the empty track is below 60.
         func white(_ x: Int, _ y: Int) -> Bool { let (r, g, b) = rgb(x, y); return min(r, g, b) > 110 && max(r, g, b) - min(r, g, b) < 30 }
-        func dark(_ x: Int, _ y: Int) -> Bool { let (r, g, b) = rgb(x, y); return max(r, g, b) < 90 }
         for y in 0..<h {
-            for x in 2..<max(2, w - 2) where green(x - 2, y) && green(x, y) && green(x + 2, y) {
+            for x in 2..<max(2, w - 2) where green(x, y) && (y == 0 || !green(x, y - 1)) {
+                guard green(x - 1, y) || green(x + 1, y) else { continue }
                 // The cap is only as wide as the bar (~8 px at 1x); wider green is scenery like fish-zone stripes.
                 var (left, right) = (x, x)
                 while left > 0, green(left - 1, y) { left -= 1 }
@@ -492,9 +504,22 @@ func castFills(_ image: CGImage) -> [(x: Int, y: Int, fill: Double)] {
                 let quarter = (bottom - fillTop) / 4
                 guard strip(at: fillTop + quarter), strip(at: (fillTop + bottom) / 2), strip(at: bottom - 1 - quarter) else { continue }
                 let (ax, ay) = (x + Int(region.minX), y + Int(region.minY))
-                if !found.contains(where: { abs($0.x - ax) <= 12 && abs($0.y - ay) <= 12 }) {
-                    found.append((ax, ay, Double(bottom - fillTop) / Double(bottom - y)))
-                }
+                columns.append(CastMeter(x: ax, y: ay, bottom: bottom + Int(region.minY),
+                                         fill: Double(bottom - fillTop) / Double(bottom - y)))
+            }
+        }
+        var found: [CastMeter] = []
+        let agreement = max(2, image.height / 300)
+        for column in columns {
+            let peers = columns.filter {
+                abs($0.x - column.x) <= max(3, image.height / 170) &&
+                abs($0.y - column.y) <= agreement && abs($0.bottom - column.bottom) <= agreement &&
+                abs($0.fill - column.fill) <= 0.025
+            }.sorted { $0.x < $1.x }
+            guard Set(peers.map(\.x)).count >= 3 else { continue }
+            let centre = peers[peers.count / 2]
+            if !found.contains(where: { $0.distance(to: centre, scale: image.height) != nil }) {
+                found.append(centre)
             }
         }
         return found
@@ -1015,6 +1040,7 @@ func run() async {
             precondition(abs(rod.push - 0.8) < 0.15 && abs(rod.pull - 0.9) < 0.15 && abs(rod.drag - 3) < 1, "\(rod)")
         } else { preconditionFailure("physics fit failed") }
         precondition(abs(slope([(0, 1), (1, 3), (2, 5)]) - 2) < 1e-9)
+        precondition(!meterClimbs([(0.1, 1), (0.2, 1), (0.35, 1)]))
         precondition(meterClimbs([(0.1, 0), (0.2, 1), (0.35, 2), (0.5, 3)]))      // real meter
         precondition(!meterClimbs([(0.1, 0), (0.1, 1), (0.1, 2), (0.11, 3)]))     // static XP bar
         precondition(!meterClimbs([(0.7, 0), (0.1, 1), (0.6, 2), (0.05, 3)]))     // flickering glow
@@ -1151,8 +1177,9 @@ func run() async {
     var releaseRate = 0.0
     var releaseHost = 0.0
     var landing: [(time: Double, value: Double)] = []
-    var meterTracks: [(x: Int, y: Int, readings: [(value: Double, time: Double)])] = []
-    var meterSpot: (x: Int, y: Int)?
+    var meterTracks: [(meter: CastMeter, readings: [(value: Double, time: Double)])] = []
+    var meterLock: Int?
+    var pendingFillTime: Double?
     var meterFrame = 0.0
     var debugReelSaved = 0.0
     var reelCheckTime = 0.0
@@ -1302,7 +1329,8 @@ func run() async {
                 reelFrames = 0
                 untimedCast = false
                 meterTracks = []
-                meterSpot = nil
+                meterLock = nil
+                pendingFillTime = nil
                 debugHold = 0
                 mouse(true, at: point, pid: targetPID)
                 held = true
@@ -1349,17 +1377,27 @@ func run() async {
                 // celebration graphics sit still or jump around).
                 if let frame = try? reader.latest(), frame.time >= pressTime, frame.time > meterFrame {
                     meterFrame = frame.time
-                    for c in castFills(frame.image) {
-                        if let i = meterTracks.firstIndex(where: { abs($0.x - c.x) <= 12 && abs($0.y - c.y) <= 120 }) {
-                            meterTracks[i].readings.append((c.fill, frame.time)) // same column; the detected top can wander
-                        } else {
-                            meterTracks.append((c.x, c.y, [(c.fill, frame.time)]))
+                    var candidates = castFills(frame.image)
+                    let order = meterTracks.indices.sorted { ($0 == meterLock ? 0 : 1, $0) < ($1 == meterLock ? 0 : 1, $1) }
+                    for i in order {
+                        let meter = meterTracks[i].meter
+                        let matches = candidates.indices.compactMap { j in
+                            meter.distance(to: candidates[j], scale: frame.image.height).map { (j, $0) }
                         }
+                        guard let match = matches.min(by: { $0.1 < $1.1 }) else { continue }
+                        let candidate = candidates.remove(at: match.0)
+                        if let last = meterTracks[i].readings.last, candidate.fill >= castTarget,
+                           candidate.fill - last.value > 0.10 + 3.5 * (frame.time - last.time) { continue }
+                        meterTracks[i].meter = candidate
+                        meterTracks[i].readings.append((candidate.fill, frame.time))
                     }
-                    meterSpot = meterTracks.filter { meterClimbs($0.readings) }.max { $0.readings.count < $1.readings.count }
-                        .map { ($0.x, $0.y) }
+                    meterTracks.append(contentsOf: candidates.map { ($0, [($0.fill, frame.time)]) })
+                    if meterLock == nil {
+                        meterLock = meterTracks.indices.filter { meterClimbs(meterTracks[$0].readings) }
+                            .max { meterTracks[$0].readings.count < meterTracks[$1].readings.count }
+                    }
                 }
-                if let spot = meterSpot, let track = meterTracks.first(where: { $0.x == spot.x && $0.y == spot.y }),
+                if let lock = meterLock, case let track = meterTracks[lock],
                    let fill = track.readings.last?.value, track.readings.last?.time == meterFrame, fills.last?.time != meterFrame {
                     fills = track.readings
                     sawCastMeter = true
@@ -1410,8 +1448,7 @@ func run() async {
                     // drift along with our release decisions.
                     let rate = fills.count >= 4 ? slope(fills.suffix(4).map { ($0.time, $0.value) }) : 0
                     if let first = fills.first, first.value < 0.4, rate > 0.3 {
-                        fillTimes.append(last.time - pressTime + max(0, castTarget + 0.015 - last.value) / rate)
-                        if fillTimes.count > 9 { fillTimes.removeFirst() }
+                        pendingFillTime = last.time - pressTime + max(0, castTarget + 0.015 - last.value) / rate
                     }
                 } else {
                     untimedCast = true
@@ -1422,7 +1459,7 @@ func run() async {
                 }
                 mouse(false, at: point, pid: targetPID)
                 held = false
-                releaseHost = hostTime()
+                releaseHost = ready && !untimedCast ? hostTime() : 0
                 releaseFill = fills.last?.value ?? 0
                 releaseRate = fills.count >= 4 ? slope(fills.suffix(4).map { ($0.time, $0.value) }) : 0
                 landing = []
@@ -1440,8 +1477,10 @@ func run() async {
                 if releaseHost > 0, let frame = try? reader.latest(), frame.time > (landing.last?.time ?? 0) {
                     if hostTime() - releaseHost > 0.5 {
                         releaseHost = 0
-                    } else if let spot = meterSpot,
-                              let value = castFills(frame.image).first(where: { abs($0.x - spot.x) <= 12 && abs($0.y - spot.y) <= 120 })?.fill {
+                    } else if frame.time >= releaseHost, let lock = meterLock,
+                              let value = castFills(frame.image).first(where: {
+                                  meterTracks[lock].meter.distance(to: $0, scale: frame.image.height) != nil
+                              })?.fill {
                         landing.append((frame.time, value))
                         let last3 = landing.suffix(3)
                         if last3.count == 3, last3.allSatisfy({ abs($0.value - value) < 0.006 }), let first = last3.first {
@@ -1452,6 +1491,10 @@ func run() async {
                             print(String(format: "Landed at %d%% (released at %d%%, delay %.0f ms).", Int(value * 100), Int(releaseFill * 100), lag * 1000))
                             // A "landing" far below where we let go is some other bar seen after the cast, not this one.
                             let plausible = value > releaseFill - 0.3
+                            if plausible, let pendingFillTime {
+                                fillTimes.append(pendingFillTime)
+                                if fillTimes.count > 9 { fillTimes.removeFirst() }
+                            }
                             if value < castTarget, rising, plausible { releaseLag = min(0.12, 0.6 * releaseLag + 0.4 * lag) }
                             // Landed below where we let go: the meter had already peaked and was falling, so we
                             // let go too late. Lead a little more next time.
@@ -1551,7 +1594,8 @@ func run() async {
                         reelFrames = 0
                         untimedCast = false
                         meterTracks = []
-                        meterSpot = nil
+                        meterLock = nil
+                pendingFillTime = nil
                         debugHold = 0
                         pressTime = hostTime()
                         // The button was already down when the fish was caught, so the game started charging at the catch:
