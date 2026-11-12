@@ -311,7 +311,7 @@ enum ReelObservation {
 }
 
 func observeReel(_ image: CGImage, expectedBar: Double? = nil, expectedWidth: Double? = nil,
-                 expectedFish: Double? = nil, motionTolerance: Double = 0.07) -> ReelObservation {
+                 expectedFish: Double? = nil, fishAge: Double = 0, motionTolerance: Double = 0.07) -> ReelObservation {
     let region = reelRegion(image.width, image.height)
     guard let crop = image.cropping(to: region) else { return .uncertain }
     let (w, h) = (crop.width, crop.height)
@@ -502,6 +502,8 @@ func observeReel(_ image: CGImage, expectedBar: Double? = nil, expectedWidth: Do
     } else {
         return .visible
     }
+    // A fish never travels this far in one frame; a reading that does is a misdetected icon, so report nothing.
+    if let expectedFish, abs(fish - expectedFish) > 0.12 + fishAge * 0.8 { return .visible }
     return .reading((fish, bar.bar, bar.width))
 }
 
@@ -2762,7 +2764,7 @@ func run() async {
                         }
                         let observation = observeReel(frame.image,
                                                       expectedBar: age < 0.18 ? expectedBar : nil,
-                                                      expectedWidth: age < 0.35 ? reelWidth : nil, expectedFish: age < 0.18 ? last?.fish : nil,
+                                                      expectedWidth: age < 0.35 ? reelWidth : nil, expectedFish: age < 0.5 ? last?.fish : nil, fishAge: age,
                                                       motionTolerance: 0.04 + min(age, 0.18) * 1.8)
                         seen = observation.reading
                         if let reading = seen, let last, age >= 0.18,
