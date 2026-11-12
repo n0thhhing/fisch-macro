@@ -1409,6 +1409,53 @@ func run() async {
         print("Exported \(clip.frames.count) frames; first at t=\(clip.frames[0].time).")
         return
     }
+    // --sim-reel <fishpaths.json> [push pull drag]: closed-loop test of the real steering functions on recorded fish
+    // paths, against a simulated bar (0.14 s input lag, walls). Prints how often the fish stayed inside the bar.
+    if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--sim-reel" {
+        guard let raw = FileManager.default.contents(atPath: CommandLine.arguments[2]),
+              let reels = try? JSONSerialization.jsonObject(with: raw) as? [[String: Any]] else { print("Could not read the fish paths."); exit(1) }
+        let args = CommandLine.arguments.dropFirst(3).compactMap(Double.init)
+        let truth = args.count >= 3 ? BarPhysics(push: args[0], pull: args[1], drag: args[2]) : BarPhysics(push: 1.0, pull: 1.1, drag: 0.7)
+        var (inside, total, exits, perfect) = (0, 0, 0, 0)
+        for reel in reels {
+            guard let ts = reel["t"] as? [Double], let fishes = reel["fish"] as? [Double], let width = reel["w"] as? Double, ts.count > 20 else { continue }
+            let w = min(0.9, max(0.08, width))
+            var (bar, speed, trim, acc, held) = (min(1 - w / 2, max(w / 2, fishes[0])), 0.0, 0.0, 0.0, false)
+            var sent: [(t: Double, held: Bool)] = [(-1, false)]
+            var history: [(t: Double, bar: Double, fish: Double)] = []
+            var (n, ok, out, wasOut) = (0, 0, 0, false)
+            var t = ts[0]
+            for (i, ft) in ts.enumerated() {
+                while t < ft { // integrate the bar to this frame
+                    let dt = 0.001
+                    let h = sent.last { $0.t <= t - 0.14 }?.held ?? false
+                    speed += ((h ? truth.push : -truth.pull) - truth.drag * speed) * dt
+                    bar += speed * dt
+                    if bar < w / 2 || bar > 1 - w / 2 { bar = min(1 - w / 2, max(w / 2, bar)); speed = 0 }
+                    t += dt
+                }
+                let fish = fishes[i]
+                history.append((ft, bar, fish)); history.removeAll { ft - $0.t > 0.1 }
+                let now = ft + 0.012
+                let (error, barSpeed, brake, fishSpeed) = predictReel(history: history, sent: sent, now: now, physics: truth, barWidth: w)
+                let duty = brake ?? reelDuty(error: error, barSpeed: barSpeed, trim: trim, barWidth: w, hover: truth.hover, fishSpeed: fishSpeed)
+                if duty > 0 && duty < 1 && bar > w / 2 + 0.02 && bar < 1 - w / 2 - 0.02 { trim = min(0.4, max(-0.4, trim + 4 * error * 0.0167)) }
+                acc += duty
+                let hold = acc >= 0.5
+                if hold { acc -= 1 }
+                if hold != held { sent.append((now, hold)); held = hold; if sent.count > 60 { sent.removeFirst(30) } }
+                if i > 10 { n += 1; let inb = abs(fish - bar) <= w / 2; if inb { ok += 1 }; if !inb && !wasOut { out += 1
+                    if CommandLine.arguments.contains("-x") {
+                        let past = fishes[max(0, i - 12)]
+                        print(String(format: "  exit %@ t=%.2f w=%.2f fish %.2f (0.2s ago %.2f) bar %.2f vbar %+.2f", reel["clip"] as? String ?? "", ft, w, fish, past, bar, speed))
+                    } }; wasOut = !inb }
+            }
+            inside += ok; total += n; exits += out; if out == 0 { perfect += 1 }
+            if CommandLine.arguments.contains("-v") { print(String(format: "%@ w=%.2f %d frames inside %.1f%% exits %d", reel["clip"] as? String ?? "", w, n, 100 * Double(ok) / Double(max(1, n)), out)) }
+        }
+        print(String(format: "inside %.2f%% of %d frames, %d exits, %d of %d reels perfect", 100 * Double(inside) / Double(max(1, total)), total, exits, perfect, reels.count))
+        return
+    }
     if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--record" {
         await recordOnly(folder: CommandLine.arguments[2], seconds: CommandLine.arguments.count > 3 ? Double(CommandLine.arguments[3]) ?? 60 : 60)
         return
@@ -2003,8 +2050,8 @@ func run() async {
                             let shouldHold = dutyAccumulator >= 0.5
                             if shouldHold { dutyAccumulator -= 1 }
                             if debugDir != nil {
-                                print(String(format: "  reel err %6.1f  vel %7.1f  hold %d  t %.3f  fish %.1f  bar %.1f",
-                                             (fish - bar) * width, barSpeed * width, shouldHold ? 1 : 0, frame.time, fish * width, bar * width))
+                                print(String(format: "  reel err %6.1f  vel %7.1f  hold %d  t %.3f  fish %.1f  bar %.1f  w %.1f",
+                                             (fish - bar) * width, barSpeed * width, shouldHold ? 1 : 0, frame.time, fish * width, bar * width, (reelWidth ?? reading.barWidth) * width))
                                 if frame.time - debugReelSaved >= 0.5 {
                                     saveDebug(frame.image, String(format: "reel%d_%.2f", castCount, frame.time))
                                     debugReelSaved = frame.time
