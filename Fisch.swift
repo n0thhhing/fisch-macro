@@ -2078,6 +2078,7 @@ func run() async {
     var landingFrame = 0.0
     var meterTracks: [(meter: CastMeter, readings: [(value: Double, time: Double)])] = []
     var meterLock: Int?
+    var meterHeight = 0 // full meter height in px, learned from locked meters; a hidden top makes the visible bar shorter
     var pendingFillTime: Double?
     var meterFrame = 0.0
     var debugReelSaved = 0.0
@@ -2597,7 +2598,12 @@ func run() async {
                 // celebration graphics sit still or jump around).
                 if let frame = try? reader.latest(), frame.time >= pressTime, frame.time > meterFrame {
                     meterFrame = frame.time
-                    var candidates = castFills(frame.image)
+                    var candidates = castFills(frame.image).map { c -> CastMeter in
+                        let h = c.bottom - c.y
+                        // Something covering the top (a popup) shortens the bar and inflates the fill: rescale to full height.
+                        guard meterHeight > 0, h < meterHeight * 94 / 100, h > meterHeight / 2 else { return c }
+                        return CastMeter(x: c.x, y: c.bottom - meterHeight, bottom: c.bottom, fill: c.fill * Double(h) / Double(meterHeight))
+                    }
                     let order = meterTracks.indices.sorted { ($0 == meterLock ? 0 : 1, $0) < ($1 == meterLock ? 0 : 1, $1) }
                     for i in order {
                         let meter = meterTracks[i].meter
@@ -2625,6 +2631,7 @@ func run() async {
                 if let lock = meterLock, case let track = meterTracks[lock],
                    let fill = track.readings.last?.value, track.readings.last?.time == meterFrame, fills.last?.time != meterFrame {
                     fills = track.readings
+                    meterHeight = track.meter.bottom - track.meter.y
                     sawCastMeter = true
                     if debugDir != nil { print(String(format: "  fill %.3f  t+%.3f", fill, meterFrame - pressTime)) }
                     // The meter falls back after peaking; once it's dropping, the best moment has passed.
