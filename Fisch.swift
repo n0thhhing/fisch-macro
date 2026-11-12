@@ -892,7 +892,6 @@ func run() async {
     var chargeStart = 0.0          // when the game started charging this cast (host time)
     var untimedCast = false        // this cast was let go by clock or fallback, not on the meter
     var castActivity = false       // a shake or reel happened since the last cast
-    var emptyCasts = 0             // casts in a row with no shake pressed and no reel
     var shakeClicks: [(x: Double, y: Double, n: Int)] = [] // clicks per spot this cast
     var releaseFill = 0.0
     var releaseRate = 0.0
@@ -983,7 +982,6 @@ func run() async {
             stage = "cast"
             since = Date()
             castRetryUntil = Date() + 5
-            emptyCasts = 0
             print("Fishing started with automatic cast timing. Press = again (or switch away from Roblox) to stop.")
         }
 
@@ -1266,7 +1264,7 @@ func run() async {
                             }
                             held = shouldHold
                         }
-                        if stage == "bite" { print("Reel bar detected."); castActivity = true; emptyCasts = 0 }
+                        if stage == "bite" { print("Reel bar detected."); castActivity = true }
                         stage = "reel"
                         lastSeen = now
                     } else if stage == "reel" && now.timeIntervalSince(lastSeen) > 0.25 { // brief misreads mid-reel aren't the end
@@ -1309,7 +1307,6 @@ func run() async {
                                 lastEnter = now
                                 print("Shake pressed with Enter at \(Int(button.x)), \(Int(button.y)).")
                                 castActivity = true
-                                emptyCasts = 0
                                 lastShakeTime = CACurrentMediaTime()
                             }
                             break
@@ -1350,25 +1347,10 @@ func run() async {
                         // An untimed cast may not have thrown at all (often the case right after a catch): shakes
                         // follow a real throw within ~2 s, so nothing (no shake, no reel) after 3.5 s means cast again.
                         print("Nothing after that cast; casting again.")
-                        emptyCasts += 1
                         stage = "cast"
                     } else if stage == "bite" && now.timeIntervalSince(since) > 90 {
                         print("No bite in 90 s; casting again.")
-                        emptyCasts += 1
                         stage = "cast"
-                    }
-                    if stage == "cast" && emptyCasts >= 10 {
-                        // Something in Roblox is blocking casts (a popup, the rod unequipped): looping won't fix it.
-                        if let frame = try? reader.latest(),
-                           let out = CGImageDestinationCreateWithURL(URL(fileURLWithPath: "stuck.png") as CFURL, "public.png" as CFString, 1, nil) {
-                            CGImageDestinationAddImage(out, frame.image, nil)
-                            CGImageDestinationFinalize(out)
-                        }
-                        emptyCasts = 0
-                        cast = nil
-                        frames?.stop()
-                        frames = nil
-                        print("10 casts in a row did nothing, so fishing stopped. Check Roblox for a popup or an unequipped rod (screen saved to stuck.png), then press = to start again.")
                     }
                 } catch {
                     if held { mouse(false, at: point, pid: targetPID) }
