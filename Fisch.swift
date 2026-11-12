@@ -335,8 +335,19 @@ func observeReel(_ image: CGImage, expectedBar: Double? = nil, expectedWidth: Do
     let nominalInset = Int(Double(w) * 0.06)
     let step = max(2, w / 100)
     let columns = Array(stride(from: nominalInset, to: w - nominalInset, by: step))
-    var best: (y: Int, votes: Int, runs: Int)?
+    func capEvidence(x: Int, y: Int) -> Bool {
+        func warmth(_ x: Int, _ y: Int) -> Int {
+            let i = y * bytesPerRow + x * 4
+            return Int(pixels[i]) - Int(pixels[i + 2])
+        }
+        let core = [-dy(2), 0, dy(2)].map { warmth(x + $0, y) }.min() ?? 0
+        let outside = max(warmth(x, y - dy(8)), warmth(x, y + dy(8)))
+        return core >= 15 && core >= outside + 12
+    }
+    let capInset = Int(Double(w) * 0.042)
+    var best: (y: Int, votes: Int, score: Int, caps: Bool)?
     for y in Swift.stride(from: max(margin, mid - dy(12)), through: min(h - margin - 1, mid + dy(12)), by: dy(2)) {
+        let caps = capEvidence(x: capInset, y: y) && capEvidence(x: w - 1 - capInset, y: y)
         let supported = columns.map { x -> Bool in
             let middle = brightness(x, y)
             let outside = min(brightness(x, y - margin), brightness(x, y + margin))
@@ -348,9 +359,10 @@ func observeReel(_ image: CGImage, expectedBar: Double? = nil, expectedWidth: Do
         }
         let votes = supported.filter { $0 }.count
         let runs = zip(supported, supported.dropFirst()).filter { !$0 && $1 }.count
-        if votes - runs * 2 > (best.map { $0.votes - $0.runs * 2 } ?? 0) { best = (y, votes, runs) }
+        let score = votes - runs * 2 + (caps ? columns.count / 2 : 0)
+        if score > (best?.score ?? 0) { best = (y, votes, score, caps) }
     }
-    guard let track = best, track.votes * 100 >= columns.count * 45 else {
+    guard let track = best, track.caps || track.votes * 100 >= columns.count * 45 else {
         return (best?.votes ?? 0) * 100 >= columns.count * 30 ? .uncertain : .absent
     }
     let y = track.y
@@ -1304,7 +1316,7 @@ func run() async {
         precondition(!meterClimbs([(0.1, 0), (0.1, 1), (0.1, 2), (0.11, 3)]))     // static XP bar
         precondition(!meterClimbs([(0.7, 0), (0.1, 1), (0.6, 2), (0.05, 3)]))     // flickering glow
         func reelFixture(width: Int, height: Int, bar: Range<Int>?, fish: Int?, background: UInt8,
-                         railVisible: Bool = true, dim: Bool = false) -> CGImage {
+                         railVisible: Bool = true, dim: Bool = false, caps: Bool = false) -> CGImage {
             let region = reelRegion(width, height)
             let scale = Double(height) / 984
             let originX = Int(region.minX), originY = Int(region.minY)
@@ -1315,13 +1327,17 @@ func run() async {
                     for x in xs {
                         let i = ((originY + middle + Int(Double(y) * scale)) * width + originX + x) * 4
                         rgba[i] = shade
-                        rgba[i + 1] = dim && shade == 83 ? 71 : shade
-                        rgba[i + 2] = dim && shade == 83 ? 60 : shade
+                        rgba[i + 1] = shade == 92 ? 62 : (dim && shade == 83 ? 71 : shade)
+                        rgba[i + 2] = shade == 92 ? 54 : (dim && shade == 83 ? 60 : shade)
                     }
                 }
             }
             let inset = Int(region.width * 0.06)
             if railVisible { paint(inset..<(Int(region.width) - inset), -15..<16, 28) }
+            if caps {
+                let cap = Int(region.width * 0.042)
+                for x in [cap, Int(region.width) - 1 - cap] { paint((x - 3)..<(x + 4), -3..<4, 92) }
+            }
             if let bar { paint(bar, -18..<19, dim ? 83 : 219) }
             if let fish { paint((fish - 2)..<(fish + 3), -16..<16, 2) }
             return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
@@ -1339,6 +1355,9 @@ func run() async {
             let gone = reelFixture(width: 1710, height: 984, bar: nil, fish: nil, background: background, railVisible: false)
             guard case .absent = observeReel(gone) else { preconditionFailure("Missing reel geometry") }
         }
+        let darkReel = reelFixture(width: 1710, height: 984, bar: 270..<518, fish: 393,
+                                   background: 0, railVisible: false, caps: true)
+        precondition(observeReel(darkReel).reading.map { abs($0.barWidth - 0.355) < 0.03 } == true)
         let dimBar = reelFixture(width: 1710, height: 984, bar: 47..<300, fish: 610, background: 170, dim: true)
         precondition(observeReel(dimBar).reading.map { abs($0.barWidth - 0.365) < 0.025 } == true)
         let resized = reelFixture(width: 1280, height: 720, bar: 165..<191, fish: 176, background: 130)
