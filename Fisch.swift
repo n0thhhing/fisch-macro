@@ -1379,6 +1379,30 @@ func locateDisconnectDialog(_ image: CGImage) -> CGPoint? {
 }
 func disconnectDialogShowing(_ image: CGImage) -> Bool { locateDisconnectDialog(image) != nil }
 
+// After a rejoin Roblox sometimes stays on an empty dark window with a grey tile while the game's sound plays. Such a
+// frame is flat (little variation around its average, ~7 against 17-50 in play) and, unlike any game scene, doesn't
+// move at all between two looks a few seconds apart.
+func grayThumbnail(_ image: CGImage) -> [UInt8]? {
+    let (w, h) = (48, 32)
+    var gray = [UInt8](repeating: 0, count: w * h)
+    let drawn = gray.withUnsafeMutableBytes { bytes -> Bool in
+        guard let ctx = CGContext(data: bytes.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w, space: CGColorSpaceCreateDeviceGray(),
+                                  bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
+        ctx.interpolationQuality = .medium
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return true
+    }
+    return drawn ? gray : nil
+}
+
+func frameIsBlank(_ thumbnail: [UInt8], previous: [UInt8]?) -> Bool {
+    let mean = Double(thumbnail.map(Int.init).reduce(0, +)) / Double(thumbnail.count)
+    let deviation = thumbnail.map { abs(Double($0) - mean) }.reduce(0, +) / Double(thumbnail.count)
+    guard deviation < 10 else { return false }
+    guard let previous, previous.count == thumbnail.count else { return true } // no earlier look to compare with
+    return Double(zip(thumbnail, previous).map { abs(Int($0) - Int($1)) }.reduce(0, +)) / Double(thumbnail.count) < 1.5
+}
+
 func looksLikePrompt(_ image: CGImage, template: PromptTemplate) -> Bool {
     guard let now = centreThumbnail(image), now.pixels.count == template.pixels.count else { return false }
     let difference = zip(now.pixels, template.pixels).map { abs(Int($0) - Int($1)) }.reduce(0, +)
@@ -1885,6 +1909,13 @@ func run() async {
         return
     }
     // --check-dialog <image>...: does each window screenshot show the Disconnected dialog?
+    if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--check-blank" {
+        for path in CommandLine.arguments.dropFirst(2) {
+            guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil), let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { continue }
+            print("\(path.split(separator: "/").last ?? "") \(grayThumbnail(image).map { frameIsBlank($0, previous: nil) } == true ? "blank" : "ok")")
+        }
+        return
+    }
     if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--check-dialog" {
         for path in CommandLine.arguments.dropFirst(2) {
             guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil), let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { continue }
@@ -2100,6 +2131,9 @@ func run() async {
     var reconnectFailures = 0   // rejoin attempts since the last fish
     let promptTemplate: PromptTemplate? = (try? Data(contentsOf: promptTemplateURL)).flatMap { try? JSONDecoder().decode(PromptTemplate.self, from: $0) }
     var promptSince: Date?
+    var blankSince: Date?
+    var lastBlankThumbnail: [UInt8]?
+    var lastBlankCheck = Date()
     var lastPromptCheck = Date()
     var reconnectCount = 0
     var lastAliveCheck = Date()
@@ -2147,8 +2181,9 @@ func run() async {
                 guard back else { halt("the internet did not come back within 30 minutes"); return }
                 print("Internet is back.")
             }
-            // First the recorded clicks through the prompt (or just Reconnect), then the deep link, and so on.
-            let viaPrompt = promptPossible && (hasRoute("rejoin") || dialog) && reconnectFailures % 2 == 1
+            // The deep link first: it is what `./Fisch --reconnect` does, and it works. Pressing Reconnect on the dialog tended to
+            // leave Roblox on a blank window. If the link fails, the next attempt clicks through the prompt, and so on.
+            let viaPrompt = promptPossible && (hasRoute("rejoin") || dialog) && reconnectFailures % 2 == 0
             reconnectCount += 1
             if await reconnect(reason, viaPrompt: viaPrompt, dialog: dialog) {
                 autoRestart = true
@@ -2389,6 +2424,24 @@ func run() async {
                 }
             } else {
                 promptSince = nil
+            }
+        }
+
+        // A window that stays blank (flat dark, nothing drawn) for long is a broken client: restart Roblox.
+        if cast != nil, !replaying, wallNow().timeIntervalSince(lastBlankCheck) > 3 {
+            lastBlankCheck = wallNow()
+            if let frame = try? frames?.latest(), hostTime() - frame.time < 0.5, let thumbnail = grayThumbnail(frame.image),
+               frameIsBlank(thumbnail, previous: lastBlankThumbnail) {
+                lastBlankThumbnail = thumbnail
+                blankSince = blankSince ?? wallNow()
+                if wallNow().timeIntervalSince(blankSince ?? wallNow()) > 90 {
+                    blankSince = nil
+                    await giveUpOrReconnect("the Roblox window has been blank for 90 s", promptPossible: false)
+                    continue
+                }
+            } else {
+                blankSince = nil
+                lastBlankThumbnail = (try? frames?.latest()).flatMap { grayThumbnail($0.image) }
             }
         }
 
