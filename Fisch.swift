@@ -1319,10 +1319,12 @@ func centreThumbnail(_ image: CGImage) -> PromptTemplate? {
     return drawn ? PromptTemplate(w: w, h: h, pixels: pixels) : nil
 }
 
-// Roblox's "Disconnected" dialog: a uniform dark-grey box (58,59,61) in the middle of the window with a white Reconnect button
-// at its lower right. Positions are fractions of the window, measured from a recorded disconnect.
-let reconnectButtonSpot = CGPoint(x: 0.554, y: 0.604)
-func disconnectDialogShowing(_ image: CGImage) -> Bool {
+// Roblox's "Disconnected" dialog: a uniform dark-grey box (58,59,61) of a fixed shape (about 1.6 times as wide as tall)
+// with a light Reconnect button at its lower right. It shows at different sizes (over the game, over the join screen),
+// so it is found as the biggest such grey region and the button is located from the box's proportions.
+// Returns the Reconnect button as a fraction of the window.
+nonisolated(unsafe) var lastDialogSpot = CGPoint(x: 0.554, y: 0.604)
+func locateDisconnectDialog(_ image: CGImage) -> CGPoint? {
     let (w, h) = (192, 128)
     var pixels = [UInt8](repeating: 0, count: w * h * 4)
     let drawn = pixels.withUnsafeMutableBytes { bytes -> Bool in
@@ -1332,16 +1334,50 @@ func disconnectDialogShowing(_ image: CGImage) -> Bool {
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
         return true
     }
-    guard drawn else { return false }
-    func rgb(_ fx: Double, _ fy: Double) -> (Int, Int, Int) {
-        let i = (min(h - 1, Int(fy * Double(h))) * w + min(w - 1, Int(fx * Double(w)))) * 4
-        return (Int(pixels[i]), Int(pixels[i + 1]), Int(pixels[i + 2]))
+    guard drawn else { return nil }
+    var grey = [Bool](repeating: false, count: w * h)
+    for i in 0..<(w * h) {
+        let (r, g, b) = (Int(pixels[i * 4]), Int(pixels[i * 4 + 1]), Int(pixels[i * 4 + 2]))
+        grey[i] = abs(r - 58) <= 3 && abs(g - 59) <= 3 && abs(b - 61) <= 3 // tight: the dim band around it is almost the same grey
     }
-    let spots: [(Double, Double)] = [(0.395, 0.40), (0.605, 0.40), (0.395, 0.48), (0.605, 0.48), (0.395, 0.56), (0.605, 0.56), (0.395, 0.63), (0.605, 0.63)]
-    let grey = spots.filter { let (r, g, b) = rgb($0.0, $0.1); return abs(r - 58) <= 8 && abs(g - 59) <= 8 && abs(b - 61) <= 8 }.count
-    let (r, g, b) = rgb(0.58, 0.604) // the white Reconnect button
-    return grey >= 7 && min(r, g, b) >= 240
+    // Biggest connected grey region.
+    var seen = [Bool](repeating: false, count: w * h)
+    var best: (area: Int, minX: Int, maxX: Int, minY: Int, maxY: Int)?
+    for start in 0..<(w * h) where grey[start] && !seen[start] {
+        var stack = [start]
+        seen[start] = true
+        var (area, minX, maxX, minY, maxY) = (0, w, 0, h, 0)
+        while let cell = stack.popLast() {
+            let (x, y) = (cell % w, cell / w)
+            area += 1
+            minX = min(minX, x); maxX = max(maxX, x); minY = min(minY, y); maxY = max(maxY, y)
+            for next in [cell - 1, cell + 1, cell - w, cell + w] where next >= 0 && next < w * h && grey[next] && !seen[next] {
+                if abs(next % w - x) <= 1 { seen[next] = true; stack.append(next) }
+            }
+        }
+        if area > (best?.area ?? 0) { best = (area, minX, maxX, minY, maxY) }
+    }
+    guard let box = best else { return nil }
+    let (bw, bh) = (box.maxX - box.minX + 1, box.maxY - box.minY + 1)
+    let (fw, fh) = (Double(bw) / Double(w), Double(bh) / Double(h))
+    let aspect = fw * Double(image.width) / (fh * Double(image.height))
+    guard (0.15...0.75).contains(fw), (0.18...0.75).contains(fh), (1.3...1.95).contains(aspect),
+          Double(box.area) >= 0.55 * Double(bw * bh) else { return nil }
+    // The Reconnect button: light, in the lower right of the box.
+    var (light, total) = (0, 0)
+    for y in (box.minY + bh * 78 / 100)...(box.minY + bh * 90 / 100) {
+        for x in (box.minX + bw * 55 / 100)...(box.minX + bw * 93 / 100) where x < w && y < h {
+            total += 1
+            let i = (y * w + x) * 4
+            if min(pixels[i], pixels[i + 1], pixels[i + 2]) >= 160 { light += 1 }
+        }
+    }
+    guard total > 0, Double(light) / Double(total) >= 0.5 else { return nil }
+    let spot = CGPoint(x: (Double(box.minX) + 0.73 * Double(bw)) / Double(w), y: (Double(box.minY) + 0.85 * Double(bh)) / Double(h))
+    lastDialogSpot = spot
+    return spot
 }
+func disconnectDialogShowing(_ image: CGImage) -> Bool { locateDisconnectDialog(image) != nil }
 
 func looksLikePrompt(_ image: CGImage, template: PromptTemplate) -> Bool {
     guard let now = centreThumbnail(image), now.pixels.count == template.pixels.count else { return false }
@@ -1513,7 +1549,7 @@ func rejoinFisch(viaPrompt: Bool = false, dialog: Bool = false) async -> Bool {
         } else {
             print("Pressing Reconnect on the disconnect dialog.")
             let f = window.frame
-            await click(at: CGPoint(x: f.minX + f.width * reconnectButtonSpot.x, y: f.minY + f.height * reconnectButtonSpot.y), pid: window.pid)
+            await click(at: CGPoint(x: f.minX + f.width * lastDialogSpot.x, y: f.minY + f.height * lastDialogSpot.y), pid: window.pid)
         }
     } else {
         let open = Process()
@@ -1852,7 +1888,7 @@ func run() async {
     if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--check-dialog" {
         for path in CommandLine.arguments.dropFirst(2) {
             guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil), let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { continue }
-            print("\(path.split(separator: "/").last ?? "") \(disconnectDialogShowing(image))")
+            print("\(path.split(separator: "/").last ?? "") \(locateDisconnectDialog(image).map { String(format: "yes, Reconnect at %.3f, %.3f", $0.x, $0.y) } ?? "no")")
         }
         return
     }
@@ -2061,7 +2097,7 @@ func run() async {
         notify("Stopped: \(reason)")
     }
 
-    var recentReconnects: [Date] = []
+    var reconnectFailures = 0   // rejoin attempts since the last fish
     let promptTemplate: PromptTemplate? = (try? Data(contentsOf: promptTemplateURL)).flatMap { try? JSONDecoder().decode(PromptTemplate.self, from: $0) }
     var promptSince: Date?
     var lastPromptCheck = Date()
@@ -2082,40 +2118,49 @@ func run() async {
     }
 
     // Used where fishing would otherwise give up: a dropped connection looks exactly like "nothing works".
+    // Gets back into the game, and keeps trying: each failed attempt (the join failed, the dialog came back, Roblox didn't start)
+    // goes round again with a longer wait, alternating clicking through the prompt and the deep link. It gives up after 8
+    // attempts in a row with no fish between them.
     func giveUpOrReconnect(_ reason: String, promptPossible: Bool = true, dialog: Bool = false) async {
-        if !(await internetReachable()) {
-            print("No internet; waiting for it to come back before rejoining (up to 30 minutes).")
-            var back = false
-            for _ in 0..<360 {
-                try? await Task.sleep(for: .seconds(5))
-                if await internetReachable() { back = true; break }
-            }
-            guard back else { halt("the internet did not come back within 30 minutes"); return }
-            print("Internet is back.")
-        }
-        recentReconnects.removeAll { wallNow().timeIntervalSince($0) > 7200 }
-        if recentReconnects.count >= 3 {
-            halt("\(reason), and it already reconnected 3 times in 2 hours", saveScreen: true)
-            return
-        }
         if let frame = try? frames?.latest(), let out = CGImageDestinationCreateWithURL(URL(fileURLWithPath: "stuck.png") as CFURL, "public.png" as CFString, 1, nil) {
             CGImageDestinationAddImage(out, frame.image, nil)
             CGImageDestinationFinalize(out)
         }
-        // First try the recorded clicks through the prompt (if recorded), next time the deep link, and so on.
-        let viaPrompt = promptPossible && (hasRoute("rejoin") || dialog) && recentReconnects.count % 2 == 0
-        recentReconnects.append(wallNow())
-        reconnectCount += 1
-        if await reconnect(reason, viaPrompt: viaPrompt, dialog: dialog) {
-            autoRestart = true
-            autoTries = 0
-            recentRestarts = []
-            recoveries = 0
-            emptyCasts = 0
-            captureRestarts = 0
-            stage = "cast"
-        } else {
-            halt("could not rejoin the game (\(reason))", saveScreen: false)
+        while true {
+            reconnectFailures += 1
+            if reconnectFailures > 8 {
+                halt("could not get back into the game after 8 attempts (\(reason))", saveScreen: false)
+                return
+            }
+            if reconnectFailures > 1 {
+                let wait = min(300.0, 15.0 * pow(2.0, Double(reconnectFailures - 2)))
+                print("Waiting \(Int(wait)) s before trying again (attempt \(reconnectFailures)/8).")
+                try? await Task.sleep(for: .seconds(wait))
+            }
+            if !(await internetReachable()) {
+                print("No internet; waiting for it to come back before rejoining (up to 30 minutes).")
+                var back = false
+                for _ in 0..<360 {
+                    try? await Task.sleep(for: .seconds(5))
+                    if await internetReachable() { back = true; break }
+                }
+                guard back else { halt("the internet did not come back within 30 minutes"); return }
+                print("Internet is back.")
+            }
+            // First the recorded clicks through the prompt (or just Reconnect), then the deep link, and so on.
+            let viaPrompt = promptPossible && (hasRoute("rejoin") || dialog) && reconnectFailures % 2 == 1
+            reconnectCount += 1
+            if await reconnect(reason, viaPrompt: viaPrompt, dialog: dialog) {
+                autoRestart = true
+                autoTries = 0
+                recentRestarts = []
+                recoveries = 0
+                emptyCasts = 0
+                captureRestarts = 0
+                stage = "cast"
+                return // if the join failed, the dialog shows up again and this runs again
+            }
+            print("That rejoin attempt failed.")
         }
     }
 
@@ -2727,7 +2772,7 @@ func run() async {
                             }
                             held = shouldHold
                         }
-                        if stage == "bite" { print("Reel bar detected."); castActivity = true; emptyCasts = 0; stats.reels += 1; recoveries = 0; captureRestarts = 0 }
+                        if stage == "bite" { print("Reel bar detected."); castActivity = true; emptyCasts = 0; stats.reels += 1; recoveries = 0; captureRestarts = 0; reconnectFailures = 0 }
                         stage = "reel"
                         lastSeen = now
                     } else if stage == "reel" && missingTrackFrames >= 4 &&
