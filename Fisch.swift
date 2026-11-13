@@ -465,6 +465,11 @@ func observeReel(_ image: CGImage, expectedBar: Double? = nil, expectedWidth: Do
             starts.append(end - span); hiddenStarts.insert(end - span)
         }
     }
+    // The rail's own brightness, so a bar that is dull against equally dull scenery can still be told from the rail.
+    let railLevel: Int = {
+        let levels = ((left + probe)..<(right - probe)).map { brightness($0, y) }.sorted()
+        return levels[levels.count / 4] // a low quartile: the bar and glints cover a minority of the rail
+    }()
     var bars: [(bar: Double, width: Double, score: Double)] = []
     for start in starts {
         for end in ends where end - start >= max(dy(15), Int(width * minBarWidth)) && Double(end - start) <= width * 0.94 {
@@ -472,7 +477,7 @@ func observeReel(_ image: CGImage, expectedBar: Double? = nil, expectedWidth: Do
                 // Arrows cut through the middle rows, while the bar reaches the outer rows.
                 let inside = rows.map { brightness(x, $0) }.sorted()[3]
                 let outside = max(brightness(x, y - margin), brightness(x, y + margin))
-                if inside >= 65 && (inside > outside + 15 || inside >= 150) { return true }
+                if inside >= 65 && (inside > outside + 15 || inside >= 150 || inside >= railLevel + 45) { return true }
                 // The inactive bar is brown even when the scenery above and below is brighter.
                 func warmth(_ row: Int) -> Int {
                     let i = row * bytesPerRow + x * 4
