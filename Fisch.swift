@@ -3030,7 +3030,7 @@ func run() async {
                         }
                         let observation = observeReel(frame.image,
                                                       expectedBar: age < 0.18 ? expectedBar : nil,
-                                                      expectedWidth: age < 0.35 ? reelWidth : nil, expectedFish: age < 0.5 ? last?.fish : nil, fishAge: age, minBarWidth: 0.1, // no rod's bar is under ~0.28 of the track; thin scenery edges aren't bars
+                                                      expectedWidth: age < 0.35 ? reelWidth : nil, expectedFish: age < 0.5 ? last?.fish : nil, fishAge: age, minBarWidth: 0.035, // a red-zone hit leaves a bar ~0.05 wide; thin scenery slivers (~0.02) still are not bars
                                                      
                                                       motionTolerance: 0.04 + min(age, 0.18) * 1.8)
                         seen = observation.reading
