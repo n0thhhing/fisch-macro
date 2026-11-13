@@ -2257,6 +2257,9 @@ func run() async {
     var reelHistory: [(t: Double, bar: Double, fish: Double)] = []
     var dutyAccumulator = 0.0
     var reelTrim = 0.0
+    var controlsInverted = false   // some reels flip the controls (release moves the bar right): detected when the bar sits stuck away from the fish
+    var stuckSince: Double?
+    var lastLogicalHold = false    // what the physics model believes was sent; the physical key is its opposite while inverted
     let recordedSpace: [(t: Double, held: Bool)] = clipReader?.events.compactMap { event in
         switch event.text {
         case "space down": return (event.time, true)
@@ -2998,7 +3001,7 @@ func run() async {
                             lastFrameTime = frame.time
                             if stage != "reel" {
                                 reelHistory = []; dutyAccumulator = 0; reelTrim = 0
-                                sentInputs = [(frame.time, held)]; barLog = []; reelWidth = nil; pendingFish = nil
+                                sentInputs = [(frame.time, held)]; barLog = []; reelWidth = nil; pendingFish = nil; controlsInverted = false; stuckSince = nil; lastLogicalHold = held
                             }
                             let width = Double(frame.image.width) * 0.408
                             let (bar, fish) = (reading.bar, reading.fish)
@@ -3048,15 +3051,28 @@ func run() async {
                                     debugReelSaved = frame.time
                                 }
                             }
-                            if shouldHold != held {
-                                reelSpace(shouldHold, pid: targetPID)
+                            // Stuck away from the fish with the bar not moving: the controls may be inverted for this reel. Flip, and flip
+                            // back if that does not free it either.
+                            let barWidthNow = reelWidth ?? reading.barWidth
+                            if abs(fish - bar) > barWidthNow / 2 + 0.06 && abs(barSpeed) < 0.15 {
+                                if stuckSince == nil { stuckSince = hostNow }
+                                if hostNow - (stuckSince ?? hostNow) > 0.8 {
+                                    controlsInverted.toggle()
+                                    stuckSince = hostNow
+                                    print("Bar stuck away from the fish; trying \(controlsInverted ? "inverted" : "normal") controls.")
+                                }
+                            } else { stuckSince = nil }
+                            let physical = shouldHold != controlsInverted
+                            if shouldHold != lastLogicalHold {
                                 sentInputs.append((hostNow, shouldHold))
+                                lastLogicalHold = shouldHold
                                 // Keep the last 3 s of inputs (for the physics fit) plus the one before (its state still applies).
                                 if let firstRecent = sentInputs.firstIndex(where: { hostNow - $0.t <= 4 }), firstRecent > 1 {
                                     sentInputs.removeFirst(firstRecent - 1)
                                 }
                             }
-                            held = shouldHold
+                            if physical != held { reelSpace(physical, pid: targetPID) }
+                            held = physical
                         }
                         if stage == "bite", navOn {
                             // With UI navigation on, Space and Enter press whatever is selected (a hotbar slot: it unequips the rod
@@ -3087,7 +3103,7 @@ func run() async {
                     } else if stage == "reel" {
                         // Predict only on fresh frames and for a short gap. Predicted positions never train the controller.
                         let time = hostTime()
-                        var shouldHold = held
+                        var shouldHold = lastLogicalHold
                         if let last = reelHistory.last, time - last.t <= 0.10 {
                             if latest?.time == reelObservationTime, reelObservationTime > lastFrameTime {
                                 lastFrameTime = reelObservationTime
@@ -3100,10 +3116,14 @@ func run() async {
                         } else if now.timeIntervalSince(lastSeen) > 0.10 {
                             shouldHold = false
                         }
-                        if shouldHold != held {
-                            reelSpace(shouldHold, pid: targetPID)
-                            held = shouldHold
-                            sentInputs.append((time, held))
+                        let physical = shouldHold != controlsInverted
+                        if shouldHold != lastLogicalHold {
+                            sentInputs.append((time, shouldHold))
+                            lastLogicalHold = shouldHold
+                        }
+                        if physical != held {
+                            reelSpace(physical, pid: targetPID)
+                            held = physical
                         }
                     } else if !noShakes, stage == "bite", let frame = try reader.latest(), frame.time > lastShakeTime,
                               let shake = seeShake(frame) {
