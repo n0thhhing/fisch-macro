@@ -2259,6 +2259,8 @@ func run() async {
     var reelTrim = 0.0
     var controlsInverted = false   // some reels flip the controls (release moves the bar right): detected when the bar sits stuck away from the fish
     var stuckSince: Double?
+    var awaySince: Double?
+    var awayHoldoff = 0.0
     var lastLogicalHold = false    // what the physics model believes was sent; the physical key is its opposite while inverted
     let recordedSpace: [(t: Double, held: Bool)] = clipReader?.events.compactMap { event in
         switch event.text {
@@ -3001,7 +3003,7 @@ func run() async {
                             lastFrameTime = frame.time
                             if stage != "reel" {
                                 reelHistory = []; dutyAccumulator = 0; reelTrim = 0
-                                sentInputs = [(frame.time, held)]; barLog = []; reelWidth = nil; pendingFish = nil; controlsInverted = false; stuckSince = nil; lastLogicalHold = held
+                                sentInputs = [(frame.time, held)]; barLog = []; reelWidth = nil; pendingFish = nil; controlsInverted = false; stuckSince = nil; awaySince = nil; awayHoldoff = 0; lastLogicalHold = held
                             }
                             let width = Double(frame.image.width) * 0.408
                             let (bar, fish) = (reading.bar, reading.fish)
@@ -3054,11 +3056,25 @@ func run() async {
                             // Stuck away from the fish with the bar not moving: the controls may be inverted for this reel. Flip, and flip
                             // back if that does not free it either.
                             let barWidthNow = reelWidth ?? reading.barWidth
+                            // Flying away from the fish and speeding up while the model says the command should be braking it: the
+                            // key mapping is flipped (a hit by a hazard did this). Persistent for 0.28 s, since a normal reversal
+                            // needs ~0.14 s of input lag to bite.
+                            if hostNow > awayHoldoff && error * barSpeed < 0 && abs(barSpeed) > 0.3 && abs(fish - bar) > barWidthNow / 2 + 0.03 {
+                                if awaySince == nil { awaySince = hostNow }
+                                if hostNow - (awaySince ?? hostNow) > 0.28 {
+                                    controlsInverted.toggle()
+                                    awaySince = hostNow
+                                    awayHoldoff = hostNow + 0.7 // the flip needs the input lag plus time to turn the bar around
+                                    stuckSince = nil
+                                    print("Bar flying away from the fish; trying \(controlsInverted ? "inverted" : "normal") controls.")
+                                }
+                            } else { awaySince = nil }
                             if abs(fish - bar) > barWidthNow / 2 + 0.06 && abs(barSpeed) < 0.15 {
                                 if stuckSince == nil { stuckSince = hostNow }
                                 if hostNow - (stuckSince ?? hostNow) > 0.8 {
                                     controlsInverted.toggle()
                                     stuckSince = hostNow
+                                    awayHoldoff = hostNow + 0.7
                                     print("Bar stuck away from the fish; trying \(controlsInverted ? "inverted" : "normal") controls.")
                                 }
                             } else { stuckSince = nil }
