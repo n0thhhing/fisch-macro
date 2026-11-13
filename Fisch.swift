@@ -312,6 +312,7 @@ enum ReelObservation {
 
 // Width of the last music-rod bar read cleanly (track widths); the same rod keeps the same bar size.
 nonisolated(unsafe) var darkSkinSpan: Double?
+nonisolated(unsafe) var darkSkinBar: Double? // where it was last seen
 
 func observeReel(_ image: CGImage, expectedBar: Double? = nil, expectedWidth: Double? = nil,
                  expectedFish: Double? = nil, fishAge: Double = 0, minBarWidth: Double = 0, motionTolerance: Double = 0.07) -> ReelObservation {
@@ -545,13 +546,19 @@ func observeReel(_ image: CGImage, expectedBar: Double? = nil, expectedWidth: Do
                 guard x - probe * 2 >= 0 else { return false }
                 return rows.filter { brightness(x, $0) >= 40 && brightness(x, $0) < 225 && brightness(x - probe * 2, $0) < 30 }.count >= 4
             }
-            var lefts = ((left + probe * 2)..<(right - probe * 2)).filter { x in outlineAt(x) && !((line.first! - 3)...(line.last! + 3)).contains(x) }
+            var lefts = (max(probe * 2, left - 1)..<(right - probe * 2)).filter { x in outlineAt(x) && !((line.first! - 3)...(line.last! + 3)).contains(x) }
             // Dim state (fish outside): no pale outline, just a near-black block against the rail's own level.
-            if lefts.isEmpty, let expectedWidth, let expectedBar {
+            // After a dropout the caller has no expectation any more: fall back on the last bar this rod showed.
+            if lefts.isEmpty, let expectedWidth = expectedWidth ?? darkSkinSpan, let expectedBar = expectedBar ?? darkSkinBar {
                 let nearLeft = Double(left) + (expectedBar - expectedWidth / 2) * width
-                let dimStart = ((left + probe * 2)..<(right - probe * 4)).filter { x in
-                    rows.filter { brightness(x - probe, $0) + 6 >= rail && brightness(x + probe, $0) <= 11 }.count >= 4
-                        && (1...4).allSatisfy { k in rows.filter { brightness(x + dy(8) * k, $0) <= 13 }.count >= 3 }
+                let dimStart = (max(probe * 2, left - 1)..<(right - probe * 4)).filter { x in
+                    rows.filter { brightness(x - probe, $0) + 6 >= rail && brightness(x + probe, $0) <= max(11, min(18, rail - 8)) }.count >= 4
+                        && { () -> Bool in // the note glyph inside the bar is white, so most (not all) of the body must be black
+                            let body = Int(expectedWidth * width) - 6
+                            guard body > 12, x + body + 3 < right else { return false }
+                            return (4..<body).filter { k in rows.filter { brightness(x + k, $0) <= 13 }.count >= 3 }.count * 10 >= (body - 4) * 6
+                                && rows.filter { brightness(x + body + 10, $0) + 6 >= rail }.count >= 4 // rail-level ground past the bar's end
+                        }()
                         && !((line.first! - 3)...(line.last! + 3)).contains(x)
                         && abs(Double(x) - nearLeft) <= width * motionTolerance // the black pole and scenery look alike
                 }
@@ -565,6 +572,18 @@ func observeReel(_ image: CGImage, expectedBar: Double? = nil, expectedWidth: Do
                 lefts = [line.first!]
             }
             var bestBar: (centre: Double, span: Double)?
+            // Last resort (black bar on a dark rail leaves nothing else to see): the white note glyph sits at the bar's centre.
+            if lefts.isEmpty {
+                func glyphColumn(_ x: Int) -> Bool {
+                    rows.filter { min(pixels[$0 * bytesPerRow + x * 4], pixels[$0 * bytesPerRow + x * 4 + 1], pixels[$0 * bytesPerRow + x * 4 + 2]) >= 200 }.count >= 1
+                        && !((line.first! - 4)...(line.last! + 4)).contains(x)
+                }
+                let glyphs = ((left + probe)..<(right - probe)).filter(glyphColumn).splitIntoRuns().filter { $0.count >= 4 && $0.count <= dy(24) }
+                let span = expectedWidth ?? darkSkinSpan ?? 0.147
+                let hint = expectedBar ?? darkSkinBar
+                let near = glyphs.map { position($0[$0.count / 2]) }.filter { hint == nil || abs($0 - hint!) <= motionTolerance }
+                if near.count == 1 { bestBar = (near[0], span) }
+            }
             for l in lefts {
                 // Right edge: the dark interior (glyph aside) gives way to rail-level ground.
                 var x = l + dy(15)
@@ -592,6 +611,7 @@ func observeReel(_ image: CGImage, expectedBar: Double? = nil, expectedWidth: Do
                 if bestBar == nil { bestBar = (centre, span) } // leftmost outline: the note glyph inside the bar has edges too
             }
             if let bestBar {
+                darkSkinBar = bestBar.centre
                 return .reading((position(line[line.count / 2]), bestBar.centre, bestBar.span))
             }
         }
@@ -2207,6 +2227,10 @@ func run() async {
     var releaseLag = 0.05
     var fillTimes: [Double] = []   // seconds from charge start to a good release, learned per session
     var chargeStart = 0.0          // when the game started charging this cast (host time)
+    var reelEndedHost = 0.0        // when the last reel ended, until the next cast shows its meter
+    var postCatchDelays: [Double] = [] // how long after a catch the game took to accept a cast (catch popup/animation)
+    var castPressesSinceReel = 0   // cast clicks since the last reel ended
+    var settleWait = 0.4           // wait after a reel before the first cast click: learned, so clicks aren't wasted on the popup
     var untimedCast = false        // this cast was let go by clock or fallback, not on the meter
     var castActivity = false       // a shake or reel happened since the last cast
     var shakeClicks: [(x: Double, y: Double, n: Int)] = [] // clicks per spot this cast
@@ -2679,6 +2703,7 @@ func run() async {
                 held = true
                 pressTime = hostTime()
                 chargeStart = pressTime // a fresh press starts the charge
+                if reelEndedHost > 0 { castPressesSinceReel += 1 }
                 since = now
                 stage = "casting"
             case "casting":
@@ -2772,6 +2797,19 @@ func run() async {
                     fills = track.readings
                     meterHeight = track.meter.bottom - track.meter.y
                     sawCastMeter = true
+                    if reelEndedHost > 0 {
+                        // First cast since the catch to show a meter. If it needed retries, the time it took is how long the
+                        // popup blocks casting: wait that long next time. If it worked first go, probe a little sooner.
+                        if castPressesSinceReel > 1 {
+                            postCatchDelays.append(min(4, max(0, chargeStart - reelEndedHost)))
+                            if postCatchDelays.count > 5 { postCatchDelays.removeFirst() }
+                            settleWait = min(3, max(settleWait, postCatchDelays.sorted()[postCatchDelays.count / 2] - 0.2))
+                        } else {
+                            settleWait = max(0.4, settleWait - 0.15)
+                        }
+                        reelEndedHost = 0
+                        castPressesSinceReel = 0
+                    }
                     if debugDir != nil { print(String(format: "  fill %.3f  t+%.3f", fill, meterFrame - pressTime)) }
                     // The meter falls back after peaking; once it's dropping, the best moment has passed.
                     // Only trust a drop near the top that lasts two readings: catch effects cause one-frame misreads.
@@ -3038,6 +3076,8 @@ func run() async {
                         pendingFish = nil
                         since = now
                         castRetryUntil = now + 5
+                        reelEndedHost = hostTime()
+                        castPressesSinceReel = 0
                         stage = "settle"
                     } else if stage == "reel" {
                         // Predict only on fresh frames and for a short gap. Predicted positions never train the controller.
@@ -3153,7 +3193,7 @@ func run() async {
                     print("Screen capture error: \(error.localizedDescription)")
                     captureLost = true
                 }
-            case "settle" where now.timeIntervalSince(since) >= 0.4:
+            case "settle" where now.timeIntervalSince(since) >= settleWait:
                 // Recast as soon as the reel UI is gone; casting retries if the click is swallowed.
                 guard let frame = try? reader.latest(), hostTime() - frame.time < 0.2 else { break }
                 if observeReel(frame.image).trackVisible {
