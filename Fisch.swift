@@ -310,6 +310,62 @@ enum ReelObservation {
     }
 }
 
+// A red hazard column (a translucent red band ~0.3 of the track wide that spans the whole strip) telegraphs where the bar
+// will be hit and shrunk. Seen as a sharp, uniform jump of redness in the bands above and below the track.
+// Returns its extent in track widths.
+func redZone(_ image: CGImage) -> ClosedRange<Double>? {
+    let region = reelRegion(image.width, image.height)
+    guard let crop = image.cropping(to: region) else { return nil }
+    let (w, h) = (crop.width, crop.height)
+    guard w > 100, h > 40 else { return nil }
+    var pixels = [UInt8](repeating: 0, count: w * 4 * h)
+    let drawn = pixels.withUnsafeMutableBytes { bytes -> Bool in
+        guard let ctx = CGContext(data: bytes.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                  space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return false }
+        ctx.draw(crop, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return true
+    }
+    guard drawn else { return nil }
+    let rows = [0.02, 0.05, 0.08, 0.11, 0.16, 0.90, 0.93, 0.96].map { min(h - 1, Int(Double(h) * $0)) }
+    var redness = [Int](repeating: 0, count: w)
+    for x in 0..<w {
+        let values = rows.map { row -> Int in
+            let i = row * w * 4 + x * 4
+            return Int(pixels[i]) - (Int(pixels[i + 1]) + Int(pixels[i + 2])) / 2
+        }.sorted()
+        redness[x] = values[values.count / 2]
+    }
+    let base = redness.sorted()[w / 4]
+    let hot = redness.map { $0 >= base + 45 }
+    var best: Range<Int>?
+    var x = 0
+    while x < w {
+        guard hot[x] else { x += 1; continue }
+        var end = x
+        while end < w, hot[end] { end += 1 }
+        if end - x >= w * 13 / 100 && end - x <= w * 45 / 100, end - x > (best?.count ?? 0) { best = x..<end }
+        x = end
+    }
+    guard let band = best else { return nil }
+    let left = Int(Double(w) * 0.06), right = w - left - 1
+    let span = Double(right - left)
+    return (Double(band.lowerBound - left) / span)...(Double(band.upperBound - left) / span)
+}
+
+// Where to aim the bar: on the fish, but if a red zone is up, as far from it as still keeps the fish inside the bar.
+func dodgeAim(fish: Double, width: Double, zone: ClosedRange<Double>?) -> Double {
+    guard let zone, width > 0.05 else { return fish }
+    let reach = max(0, width / 2 - 0.035)
+    func overlap(_ centre: Double) -> Double { max(0, min(centre + width / 2, zone.upperBound) - max(centre - width / 2, zone.lowerBound)) }
+    var best = (centre: fish, overlap: overlap(fish))
+    for step in stride(from: -reach, through: reach, by: 0.01) where fish + step >= width / 2 && fish + step <= 1 - width / 2 { // the bar can't go past the walls
+        let o = overlap(fish + step)
+        if o < best.overlap - 0.002 || (abs(o - best.overlap) <= 0.002 && abs(step) < abs(best.centre - fish)) { best = (fish + step, o) }
+    }
+    return min(1, max(0, best.centre))
+}
+
 // Width of the last music-rod bar read cleanly (track widths); the same rod keeps the same bar size.
 nonisolated(unsafe) var darkSkinSpan: Double?
 nonisolated(unsafe) var darkSkinBar: Double? // where it was last seen
@@ -1882,6 +1938,10 @@ func run() async {
         let physics = BarPhysics()
         precondition(wallBrake(bar: 0.84, speed: 0.5, width: 0.2, physics: physics) == 0)
         precondition(wallBrake(bar: 0.16, speed: -0.5, width: 0.2, physics: physics) == 1)
+        precondition(dodgeAim(fish: 0.5, width: 0.4, zone: nil) == 0.5)
+        precondition(dodgeAim(fish: 0.5, width: 0.4, zone: 0.55...0.85) < 0.5) // zone to the right: lean left, fish still inside
+        precondition(dodgeAim(fish: 0.5, width: 0.4, zone: 0.15...0.45) > 0.5)
+        precondition(abs(dodgeAim(fish: 0.5, width: 0.4, zone: 0.55...0.85) - 0.5) <= 0.2)
         precondition(wallBrake(bar: 0.5, speed: 0.5, width: 0.2, physics: physics) == nil)
         precondition(wallBrake(bar: 0.9, speed: 0.02, width: 0.2, physics: physics) == nil)
         let turn = [(0.0, 0.5, 0.3), (0.02, 0.5, 0.45), (0.04, 0.5, 0.60),
@@ -2261,6 +2321,8 @@ func run() async {
     var stuckSince: Double?
     var awaySince: Double?
     var awayHoldoff = 0.0
+    var lastZone: (range: ClosedRange<Double>, t: Double)?
+    var lastRealFish: Double?
     var lastLogicalHold = false    // what the physics model believes was sent; the physical key is its opposite while inverted
     let recordedSpace: [(t: Double, held: Bool)] = clipReader?.events.compactMap { event in
         switch event.text {
@@ -3003,11 +3065,14 @@ func run() async {
                             lastFrameTime = frame.time
                             if stage != "reel" {
                                 reelHistory = []; dutyAccumulator = 0; reelTrim = 0
-                                sentInputs = [(frame.time, held)]; barLog = []; reelWidth = nil; pendingFish = nil; controlsInverted = false; stuckSince = nil; awaySince = nil; awayHoldoff = 0; lastLogicalHold = held
+                                sentInputs = [(frame.time, held)]; barLog = []; reelWidth = nil; pendingFish = nil; controlsInverted = false; stuckSince = nil; awaySince = nil; awayHoldoff = 0; lastLogicalHold = held; lastZone = nil; lastRealFish = nil
                             }
                             let width = Double(frame.image.width) * 0.408
-                            let (bar, fish) = (reading.bar, reading.fish)
-                            if let last = reelHistory.last, abs(fish - last.fish) > 0.2, frame.time - last.t < 0.15,
+                            let (bar, realFish) = (reading.bar, reading.fish)
+                            if let zone = redZone(frame.image) { lastZone = (zone, frame.time) }
+                            let zoneNow = lastZone.flatMap { frame.time - $0.t < 0.15 ? $0.range : nil }
+                            let fish = dodgeAim(fish: realFish, width: reelWidth ?? reading.barWidth, zone: zoneNow)
+                            if let last = reelHistory.last, let lastReal = lastRealFish, abs(realFish - lastReal) > 0.2, frame.time - last.t < 0.15,
                                pendingFish.map({ abs($0 - fish) < 0.03 }) != true {
                                 pendingFish = fish
                                 if held, hostTime() - last.t > 0.10 {
@@ -3020,6 +3085,7 @@ func run() async {
                             pendingFish = nil
                             reelWidth = reelWidth.map { 0.9 * $0 + 0.1 * reading.barWidth } ?? reading.barWidth
                             // Keep stationary samples so a stopped fish no longer extrapolates its old speed.
+                            lastRealFish = realFish
                             reelHistory.append((frame.time, bar, fish))
                             reelHistory.removeAll { frame.time - $0.t > 0.1 }
                             let hostNow = hostTime()
