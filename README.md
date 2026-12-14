@@ -1,6 +1,7 @@
 # Fisch macro
 
 macOS macro that auto-fishes Roblox "Fisch": reads the reel bar, cast meter and shake prompts from the window capture and steers the reel.
+Input automation only (screen capture in, keyboard/mouse out): see HOW-IT-WORKS.md.
 
 ```
 Sources/          the macro (Swift), one file per area, built together by build.sh
