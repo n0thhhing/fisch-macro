@@ -1,9 +1,12 @@
-stuck.png
-recordings/
-logs/
 *.tmp
 .DS_Store
-route.json
-rejoin.json
+Fisch.new
+gui/FischMenu.app/
+logs/
+recordings/
 rejoin-template.json
+rejoin.json
+route.json
 server.json
+stuck.png
+backups/

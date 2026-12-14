@@ -1,8 +1,8 @@
 # Fisch macro: handoff
 
-Project: `/Users/levi.napz/Projects/fisch-macro` (local git, no remote, never push). One Swift file, `Fisch.swift`
+Project: `/Users/levi.napz/Projects/fisch-macro` (local git, no remote, never push). One Swift file, `Sources/*.swift`
 (~1700 lines), builds to the `Fisch` executable that `Start.command` runs. macOS only.
-Build: `swiftc -O Fisch.swift -o /tmp/Fisch.new && /tmp/Fisch.new --self-test` (prints "Steering checks passed."),
+Build: `./build.sh /tmp/Fisch.new && /tmp/Fisch.new --self-test` (prints "Steering checks passed."),
 then `rm Fisch && cp /tmp/Fisch.new Fisch` (never `cp` over a running binary: it gets SIGKILLed).
 
 ## What it does
@@ -25,7 +25,7 @@ FISCH_RECORD=recordings ./Fisch                          # records a .fclip per 
 ./Fisch --clip-export recordings/X.fclip outdir [every]  # dump the stored crops as PNGs
 ```
 - Clip format: JSON header line, then per frame a JSON line plus LZ4 crops (reel strip region always; cast region only
-  around casts / when the reel reading is lost). `ClipWriter`/`ClipReader` in `Fisch.swift`.
+  around casts / when the reel reading is lost). `ClipWriter`/`ClipReader` in `Sources/*.swift`.
 - Replay uses `hostTime()`/`wallNow()` (virtual clock) instead of `CACurrentMediaTime()`/`Date()`. Shake buttons can't be
   re-detected (only crops are stored), so their results are stored as events `shake x y selected` and read back by `seeShake`.
 - `recordings/` is gitignored (the clip is 2.6 GB). Real clip: `recordings/ancient-night-1.fclip` (151 s, Random Rod,
@@ -141,7 +141,7 @@ occlusions, window size/scale changes, fast fish, several rod widths, both cast-
 starts/ends, accepted wrong positions, early releases, time to reacquire, valid readings rejected, detector runtime,
 frame age at decision. Tune on some clips, hold out others. Report synthetic and real results separately. Need more real
 clips: bright backgrounds, a stepped meter rod (Plastic), an Artisan rod, window resize, long occlusion. Baseline binary:
-`git show 63287b7:Fisch.swift > /tmp/baseline.swift && swiftc -O /tmp/baseline.swift -o /tmp/Fisch.baseline`.
+`git show 63287b7:Sources/*.swift > /tmp/baseline.swift && swiftc -O /tmp/baseline.swift -o /tmp/Fisch.baseline`.
 Final: rebuild `Fisch`, check `./Start.command` launches it, `--self-test` passes, list what still needs live testing.
 
 ## Gotchas (learned the hard way)
@@ -158,7 +158,7 @@ Final: rebuild `Fisch`, check `./Start.command` launches it, `--self-test` passe
 ## Known issue: shake detection (workaround: `./Start.command --no-shakes`)
 
 **Symptom.** After a reconnect the recorded route ends at a spot facing a big grassy hill. The shake detector (`shakeButton`,
-Fisch.swift) then reports a "shake" on nearly every frame at a different place in the bottom right (x 1220-1500, y 740-890 of
+Sources/*.swift) then reports a "shake" on nearly every frame at a different place in the bottom right (x 1220-1500, y 740-890 of
 a 1710x983 window), always with `selected = 0`. In the `casting` stage that one sighting ended the cast before it started
 ("Shake showing; the line is out", stage -> bite), so the macro sat in `bite` waiting for a fish that was never cast for, and
 the stall/recovery logic took minutes to react. Found from `recordings/clip-20261112-033111.fclip` (frames from idx 3523, t=169 s;
